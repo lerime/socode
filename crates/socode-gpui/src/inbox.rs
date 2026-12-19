@@ -71,6 +71,8 @@ pub(crate) struct Inbox {
     sessions: Vec<Session>,
     focus: FocusHandle,
     search: Entity<Input>,
+    /// Narrows the people of the filter menu's author section.
+    author_search: Entity<Input>,
     comment: Entity<Input>,
     summary_scroll: ListState,
     summary_width: std::rc::Rc<std::cell::Cell<Pixels>>,
@@ -126,6 +128,9 @@ pub(crate) struct Inbox {
     post_error: Option<String>,
     thread_error: Option<String>,
     expanded_comments: std::collections::HashSet<String>,
+    /// Author logins seen per project and source, so the author filter keeps
+    /// offering them after a fetch narrowed to the chosen ones.
+    known_authors: std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
     merge_action: String,
     reply: Option<(String, String)>,
     generation: u64,
@@ -493,6 +498,8 @@ impl Inbox {
         // Each project has its own filters; a new one opens scoped to itself.
         state.open_project(&cwd, &projects);
         let search = cx.new(|cx| Input::field("Filter inbox", "Filter inbox", content(0.4), cx));
+        let author_search =
+            cx.new(|cx| Input::field("Search people", "Search people…", content(0.4), cx));
         let comment = cx.new(Input::inbox_comment);
         let connect_url = cx.new(|cx| Input::field("Instance URL", "https://", content(0.4), cx));
         let connect_email = cx.new(|cx| Input::field("Email", "you@example.com", content(0.4), cx));
@@ -505,6 +512,7 @@ impl Inbox {
         });
         let subscriptions = vec![
             cx.subscribe(&search, |_, _, _: &input::Changed, cx| cx.notify()),
+            cx.subscribe(&author_search, |_, _, _: &input::Changed, cx| cx.notify()),
             cx.subscribe(&comment, |this, _, _: &input::Changed, cx| {
                 let count = this.summary_scroll.item_count();
                 this.summary_scroll
@@ -580,6 +588,7 @@ impl Inbox {
             sessions: vec![],
             focus: cx.focus_handle(),
             search,
+            author_search,
             comment,
             summary_scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             summary_width: Default::default(),
@@ -624,6 +633,7 @@ impl Inbox {
             post_error: None,
             thread_error: None,
             expanded_comments: Default::default(),
+            known_authors: Default::default(),
             merge_action: "merge".into(),
             reply: None,
             generation: 0,
@@ -855,6 +865,13 @@ impl Inbox {
                     .items
                     .sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
                 this.state.seen.seed(&snapshot.items);
+                let project = socode_core::files::path_key(&this.service.cwd.to_string_lossy());
+                for item in snapshot.items.iter().filter(|i| !i.author.login.is_empty()) {
+                    (this.known_authors)
+                        .entry((project.clone(), item.provider.clone()))
+                        .or_default()
+                        .insert(item.author.login.clone());
+                }
                 this.snapshot = snapshot;
                 this.place_pinned(cx);
                 this.sessions = sessions;

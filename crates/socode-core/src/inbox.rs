@@ -364,6 +364,18 @@ impl Filters {
             "open"
         }
     }
+    /// The chosen authors GitHub is asked about, sorted and without blanks
+    /// or repeats.
+    pub fn fetch_authors(&self) -> Vec<String> {
+        let mut authors: Vec<String> = (self.authors.iter())
+            .map(|login| login.trim())
+            .filter(|login| !login.is_empty())
+            .map(str::to_string)
+            .collect();
+        authors.sort();
+        authors.dedup();
+        authors
+    }
     pub fn matches(&self, item: &Item, source: &str, search: &str) -> bool {
         if item.provider != source {
             return false;
@@ -504,6 +516,9 @@ pub struct ViewState {
     pub diff_tree_width: f32,
     /// Each project's filters, by the key of its path.
     pub project_filters: BTreeMap<String, ProjectFilters>,
+    /// The authors listed first in the author filter, by source. A team is
+    /// the same in every project, so pins are not kept per project.
+    pub pinned_authors: BTreeMap<String, Vec<String>>,
 }
 impl Default for ViewState {
     fn default() -> Self {
@@ -517,10 +532,27 @@ impl Default for ViewState {
             list_width: 280.,
             diff_tree_width: DIFF_TREE_WIDTH,
             project_filters: BTreeMap::new(),
+            pinned_authors: BTreeMap::new(),
         }
     }
 }
 impl ViewState {
+    /// The authors pinned in the author filter of `source`.
+    pub fn pinned_authors(&self, source: &str) -> &[String] {
+        self.pinned_authors.get(source).map_or(&[], Vec::as_slice)
+    }
+    /// Pins `login` in the author filter of `source`, or unpins it.
+    pub fn toggle_pinned_author(&mut self, source: &str, login: &str) {
+        let pins = self.pinned_authors.entry(source.to_owned()).or_default();
+        if let Some(ix) = pins.iter().position(|pin| pin == login) {
+            pins.remove(ix);
+        } else {
+            pins.push(login.to_owned());
+        }
+        if pins.is_empty() {
+            self.pinned_authors.remove(source);
+        }
+    }
     /// Makes the filters of the project at `cwd` the current ones. A project
     /// opened for the first time starts from the defaults, scoped to itself.
     pub fn open_project(&mut self, cwd: &Path, projects: &[PathBuf]) {
@@ -581,13 +613,14 @@ impl ViewState {
         let mut monday = self.monday_boards.clone();
         monday.sort();
         format!(
-            "{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}",
             self.filters.assigned_to_me,
             self.filters.fetch_state(),
             paths.join("|"),
             teams.join(","),
             jira.join(","),
-            monday.join(",")
+            monday.join(","),
+            self.filters.fetch_authors().join(",")
         )
     }
     pub fn load(store: &Store) -> Self {
@@ -787,6 +820,70 @@ fn not_a_provider_checkout(error: &str) -> bool {
     ]
     .iter()
     .any(|benign| error.contains(benign))
+}
+
+/// The logins the author filter offers: those seen earlier, the authors of
+/// the loaded items of `source`, and any still chosen so they can be cleared.
+/// Seen ones matter once GitHub is asked for the chosen authors only, as the
+/// loaded items then name no one else.
+pub fn author_choices<'a>(
+    seen: impl IntoIterator<Item = &'a String>,
+    items: &[Item],
+    source: &str,
+    chosen: &[String],
+) -> std::collections::BTreeSet<String> {
+    let mut authors: std::collections::BTreeSet<String> = seen.into_iter().cloned().collect();
+    authors.extend(
+        (items.iter())
+            .filter(|i| i.provider == source && !i.author.login.is_empty())
+            .map(|i| i.author.login.clone()),
+    );
+    authors.extend(chosen.iter().cloned());
+    authors
+}
+
+/// The rows of the author filter: pinned authors first, then the other
+/// choices, each part sorted. A pin stays listed even when no loaded item
+/// names it. `query` keeps the logins that contain it, case ignored.
+pub fn author_rows(
+    choices: std::collections::BTreeSet<String>,
+    pinned: &[String],
+    query: &str,
+) -> Vec<(String, bool)> {
+    let query = query.trim().to_lowercase();
+    let pinned: std::collections::BTreeSet<&String> = pinned.iter().collect();
+    let shown = |login: &str| query.is_empty() || login.to_lowercase().contains(&query);
+    let mut rows: Vec<(String, bool)> = (pinned.iter())
+        .filter(|login| shown(login))
+        .map(|login| ((*login).clone(), true))
+        .collect();
+    rows.extend(
+        (choices.into_iter())
+            .filter(|login| !pinned.contains(login) && shown(login))
+            .map(|login| (login, false)),
+    );
+    rows
+}
+
+/// One list call per checkout, kind and author; no author asks for everyone.
+fn work_item_jobs<'a>(
+    checkouts: &'a [(&'a PathBuf, String)],
+    authors: &'a [String],
+) -> Vec<(&'a PathBuf, &'a str, &'static str, &'a str)> {
+    let authors: Vec<&str> = if authors.is_empty() {
+        vec![""]
+    } else {
+        authors.iter().map(String::as_str).collect()
+    };
+    let mut jobs = vec![];
+    for (project, repo) in checkouts {
+        for kind in ["issue", "pr"] {
+            for author in &authors {
+                jobs.push((*project, repo.as_str(), kind, *author));
+            }
+        }
+    }
+    jobs
 }
 
 fn repo_checkouts<'a>(
@@ -1019,15 +1116,15 @@ impl Service {
                     let at = projects.iter().position(|p| p.as_path() == project)?;
                     resolved[at].clone().ok()
                 });
-                let jobs: Vec<(&PathBuf, &str, &str)> = checkouts
-                    .iter()
-                    .flat_map(|(project, repo)| {
-                        ["issue", "pr"].map(|kind| (*project, repo.as_str(), kind))
-                    })
-                    .collect();
+                let authors = if provider == "github" {
+                    state.filters.fetch_authors()
+                } else {
+                    vec![]
+                };
+                let jobs = work_item_jobs(&checkouts, &authors);
                 let fetched = parallel(
                     &jobs,
-                    |(project, repo, kind)| -> Result<Vec<Item>, String> {
+                    |(project, repo, kind, author)| -> Result<Vec<Item>, String> {
                         Ok(match provider {
                             "github" => convert(github::git_github_work_items_for(
                                 project,
@@ -1036,6 +1133,7 @@ impl Service {
                                 state.filters.assigned_to_me,
                                 state.filters.fetch_state(),
                                 "",
+                                author,
                                 limit,
                             )?)?,
                             "gitlab" => convert(gitlab::gitlab_list_work_items(
@@ -1058,7 +1156,7 @@ impl Service {
                     },
                 );
                 let mut first_error: Option<String> = None;
-                for ((project, _, _), fetched) in jobs.iter().zip(fetched) {
+                for ((project, _, _, _), fetched) in jobs.iter().zip(fetched) {
                     // One kind failing (e.g. a repository with issues
                     // disabled) must not hide the other kind's rows.
                     let rows = match fetched {
@@ -1557,6 +1655,127 @@ mod notification_tests {
         assert!(filters.matches(&item("ana"), "github", ""));
         assert!(!filters.matches(&item("bo"), "github", ""));
         assert!(!filters.matches(&item(""), "github", ""));
+    }
+
+    #[test]
+    fn github_is_asked_once_per_checkout_kind_and_author() {
+        let app = PathBuf::from("/work/app");
+        let lib = PathBuf::from("/work/lib");
+        let checkouts = vec![
+            (&app, "acme/app".to_string()),
+            (&lib, "acme/lib".to_string()),
+        ];
+        let everyone = work_item_jobs(&checkouts, &[]);
+        assert_eq!(everyone.len(), 4);
+        assert!(everyone.iter().all(|(_, _, _, author)| author.is_empty()));
+        let authors = vec!["ana".to_string(), "bo".to_string()];
+        let chosen = work_item_jobs(&checkouts, &authors);
+        assert_eq!(chosen.len(), 8);
+        for repo in ["acme/app", "acme/lib"] {
+            for kind in ["issue", "pr"] {
+                for author in ["ana", "bo"] {
+                    assert!(
+                        chosen.contains(&(
+                            if repo == "acme/app" { &app } else { &lib },
+                            repo,
+                            kind,
+                            author
+                        )),
+                        "missing {repo} {kind} {author}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn author_choices_keep_authors_seen_before_the_fetch_was_narrowed() {
+        let item = |provider: &str, login: &str| Item {
+            provider: provider.into(),
+            kind: "pr".into(),
+            author: Person {
+                login: login.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Only ana's items are loaded now; bo was seen in an earlier fetch,
+        // cy is still chosen, and the GitLab and blank authors stay out.
+        let items = vec![
+            item("github", "ana"),
+            item("gitlab", "dee"),
+            item("github", ""),
+        ];
+        let seen = vec!["bo".to_string()];
+        let chosen = vec!["ana".to_string(), "cy".to_string()];
+        let choices = author_choices(&seen, &items, "github", &chosen);
+        assert_eq!(
+            choices.into_iter().collect::<Vec<_>>(),
+            vec!["ana", "bo", "cy"]
+        );
+    }
+
+    #[test]
+    fn fetched_authors_are_sorted_without_blanks_or_repeats() {
+        let filters = Filters {
+            authors: vec!["bo".into(), " ".into(), "ana".into(), "bo".into()],
+            ..Default::default()
+        };
+        assert_eq!(filters.fetch_authors(), vec!["ana", "bo"]);
+    }
+
+    #[test]
+    fn fetch_scope_follows_the_chosen_authors_in_any_order() {
+        let projects = vec![PathBuf::from("/work/app")];
+        let mut state = ViewState::default();
+        let everyone = state.fetch_scope(&projects);
+        state.filters.authors = vec!["bo".into(), "ana".into()];
+        let chosen = state.fetch_scope(&projects);
+        assert_ne!(everyone, chosen);
+        state.filters.authors = vec!["ana".into(), "bo".into()];
+        assert_eq!(state.fetch_scope(&projects), chosen);
+    }
+
+    #[test]
+    fn pinned_authors_lead_the_rows_even_when_not_loaded() {
+        let choices = ["cem", "ana", "bo"].map(String::from).into();
+        let pinned = ["zed", "bo"].map(String::from);
+        assert_eq!(
+            author_rows(choices, &pinned, ""),
+            [("bo", true), ("zed", true), ("ana", false), ("cem", false)]
+                .map(|(login, pin)| (login.to_string(), pin))
+        );
+    }
+
+    #[test]
+    fn author_rows_keep_the_logins_containing_the_query_case_ignored() {
+        let choices = ["Ruhi", "ana", "yucefaruk"].map(String::from).into();
+        let pinned = ["faruk-bot".to_string()];
+        assert_eq!(
+            author_rows(choices, &pinned, " RU "),
+            [("faruk-bot", true), ("Ruhi", false), ("yucefaruk", false)]
+                .map(|(login, pin)| (login.to_string(), pin))
+        );
+        assert!(author_rows(Default::default(), &pinned, "nobody").is_empty());
+    }
+
+    #[test]
+    fn pins_are_kept_per_source_and_toggle_off() {
+        let mut state = ViewState::default();
+        state.toggle_pinned_author("github", "ana");
+        state.toggle_pinned_author("github", "bo");
+        assert_eq!(state.pinned_authors("github"), ["ana", "bo"]);
+        assert!(state.pinned_authors("gitlab").is_empty());
+        state.toggle_pinned_author("github", "ana");
+        state.toggle_pinned_author("github", "bo");
+        assert!(state.pinned_authors.is_empty());
+    }
+
+    #[test]
+    fn saved_state_without_pins_still_loads() {
+        let state: ViewState = serde_json::from_str(r#"{"source":"gitlab"}"#).unwrap();
+        assert_eq!(state.source, "gitlab");
+        assert!(state.pinned_authors.is_empty());
     }
 
     #[test]
