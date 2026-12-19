@@ -169,9 +169,6 @@ fn parse_github_repositories(json: &str) -> Result<Vec<String>, String> {
     Ok(repos)
 }
 
-/// Lists one kind of a repository's work items; a non-empty `author` asks
-/// GitHub for that person's items only.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn git_github_work_items_for(
     root: &Path,
     repo: &str,
@@ -179,7 +176,6 @@ pub(super) fn git_github_work_items_for(
     assigned_to_me: bool,
     state: &str,
     search: &str,
-    author: &str,
     limit: u32,
 ) -> Result<Vec<GitHubWorkItem>, String> {
     let kind = kind.trim();
@@ -188,33 +184,6 @@ pub(super) fn git_github_work_items_for(
     }
     let (owner, name) = split_github_repo(repo)?;
     let repo = format!("{owner}/{name}");
-    let args =
-        github_work_item_list_args(kind, &repo, assigned_to_me, state, search, author, limit);
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let json = match gh_checked(root, &refs) {
-        Ok(json) => json,
-        // A repository with issues switched off has no issues to list. As
-        // an error it took the inbox's place whenever the repository also
-        // had no pull request to show.
-        Err(error) if kind == "issue" && issues_disabled(&error) => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    parse_github_work_items(&json, kind, &repo)
-}
-
-/// The `gh <kind> list` arguments. The author goes in `--author`, not as an
-/// `author:` qualifier in `--search`: gh before 2.79 sends the search to
-/// GitHub's legacy issue search and later versions to the advanced one, and
-/// the two read repeated or grouped qualifiers differently.
-fn github_work_item_list_args(
-    kind: &str,
-    repo: &str,
-    assigned_to_me: bool,
-    state: &str,
-    search: &str,
-    author: &str,
-    limit: u32,
-) -> Vec<String> {
     let state = if state.trim().eq_ignore_ascii_case("all") {
         "all"
     } else {
@@ -230,15 +199,10 @@ fn github_work_item_list_args(
         "--limit".into(),
         limit,
         "--repo".into(),
-        repo.into(),
+        repo.clone(),
         "--json".into(),
         fields.into(),
     ];
-    let author = author.trim();
-    if !author.is_empty() {
-        args.push("--author".into());
-        args.push(author.into());
-    }
     // Pull requests also match when my review is requested, in one query:
     // `is:pr (review-requested:@me OR assignee:@me)`.
     let mut query = search.trim().to_string();
@@ -257,7 +221,16 @@ fn github_work_item_list_args(
         args.push("--search".into());
         args.push(query);
     }
-    args
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let json = match gh_checked(root, &refs) {
+        Ok(json) => json,
+        // A repository with issues switched off has no issues to list. As
+        // an error it took the inbox's place whenever the repository also
+        // had no pull request to show.
+        Err(error) if kind == "issue" && issues_disabled(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    parse_github_work_items(&json, kind, &repo)
 }
 
 /// gh's refusal to list issues: "the 'owner/name' repository has disabled issues".
@@ -1549,8 +1522,8 @@ fn git_diff_full_context(root: &Path, base: &str, head: &str) -> Result<(String,
 #[cfg(test)]
 mod tests {
     use super::{
-        github_work_item_fields, github_work_item_list_args, issues_disabled,
-        parse_github_pr_files, parse_github_work_item_details, parse_github_work_items,
+        github_work_item_fields, issues_disabled, parse_github_pr_files,
+        parse_github_work_item_details, parse_github_work_items,
     };
     use crate::inbox::Person;
 
@@ -1655,44 +1628,5 @@ mod tests {
         );
         assert_eq!(items[1].author, Person::default());
         assert_eq!(items[2].author, Person::default());
-    }
-
-    fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-        let at = args.iter().position(|arg| arg == name)?;
-        args.get(at + 1).map(String::as_str)
-    }
-
-    #[test]
-    fn list_args_ask_github_for_the_author() {
-        let args = github_work_item_list_args("pr", "acme/app", false, "open", "", "octocat", 40);
-        assert_eq!(flag(&args, "--author"), Some("octocat"));
-        assert_eq!(flag(&args, "--repo"), Some("acme/app"));
-        assert_eq!(flag(&args, "--state"), Some("open"));
-        assert_eq!(flag(&args, "--limit"), Some("40"));
-        assert_eq!(flag(&args, "--search"), None);
-    }
-
-    #[test]
-    fn list_args_without_an_author_list_everyone() {
-        for author in ["", "  "] {
-            let args =
-                github_work_item_list_args("issue", "acme/app", false, "all", "", author, 100);
-            assert!(!args.iter().any(|arg| arg == "--author"));
-        }
-    }
-
-    #[test]
-    fn list_args_keep_the_assignment_filter_beside_the_author() {
-        let pr = github_work_item_list_args("pr", "acme/app", true, "open", "", "octocat", 40);
-        assert_eq!(flag(&pr, "--author"), Some("octocat"));
-        assert_eq!(
-            flag(&pr, "--search"),
-            Some("(review-requested:@me OR assignee:@me)")
-        );
-        let issue =
-            github_work_item_list_args("issue", "acme/app", true, "open", "", "octocat", 40);
-        assert_eq!(flag(&issue, "--author"), Some("octocat"));
-        assert_eq!(flag(&issue, "--assignee"), Some("@me"));
-        assert_eq!(flag(&issue, "--search"), None);
     }
 }

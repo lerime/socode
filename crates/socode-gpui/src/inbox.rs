@@ -128,9 +128,6 @@ pub(crate) struct Inbox {
     post_error: Option<String>,
     thread_error: Option<String>,
     expanded_comments: std::collections::HashSet<String>,
-    /// Author logins seen per project and source, so the author filter keeps
-    /// offering them after a fetch narrowed to the chosen ones.
-    known_authors: std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>,
     merge_action: String,
     reply: Option<(String, String)>,
     generation: u64,
@@ -633,7 +630,6 @@ impl Inbox {
             post_error: None,
             thread_error: None,
             expanded_comments: Default::default(),
-            known_authors: Default::default(),
             merge_action: "merge".into(),
             reply: None,
             generation: 0,
@@ -865,13 +861,6 @@ impl Inbox {
                     .items
                     .sort_by_key(|item| std::cmp::Reverse(item.updated_ms()));
                 this.state.seen.seed(&snapshot.items);
-                let project = socode_core::files::path_key(&this.service.cwd.to_string_lossy());
-                for item in snapshot.items.iter().filter(|i| !i.author.login.is_empty()) {
-                    (this.known_authors)
-                        .entry((project.clone(), item.provider.clone()))
-                        .or_default()
-                        .insert(item.author.login.clone());
-                }
                 this.snapshot = snapshot;
                 this.place_pinned(cx);
                 this.sessions = sessions;

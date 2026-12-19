@@ -364,18 +364,6 @@ impl Filters {
             "open"
         }
     }
-    /// The chosen authors GitHub is asked about, sorted and without blanks
-    /// or repeats.
-    pub fn fetch_authors(&self) -> Vec<String> {
-        let mut authors: Vec<String> = (self.authors.iter())
-            .map(|login| login.trim())
-            .filter(|login| !login.is_empty())
-            .map(str::to_string)
-            .collect();
-        authors.sort();
-        authors.dedup();
-        authors
-    }
     pub fn matches(&self, item: &Item, source: &str, search: &str) -> bool {
         if item.provider != source {
             return false;
@@ -613,14 +601,13 @@ impl ViewState {
         let mut monday = self.monday_boards.clone();
         monday.sort();
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}",
             self.filters.assigned_to_me,
             self.filters.fetch_state(),
             paths.join("|"),
             teams.join(","),
             jira.join(","),
-            monday.join(","),
-            self.filters.fetch_authors().join(",")
+            monday.join(",")
         )
     }
     pub fn load(store: &Store) -> Self {
@@ -822,26 +809,6 @@ fn not_a_provider_checkout(error: &str) -> bool {
     .any(|benign| error.contains(benign))
 }
 
-/// The logins the author filter offers: those seen earlier, the authors of
-/// the loaded items of `source`, and any still chosen so they can be cleared.
-/// Seen ones matter once GitHub is asked for the chosen authors only, as the
-/// loaded items then name no one else.
-pub fn author_choices<'a>(
-    seen: impl IntoIterator<Item = &'a String>,
-    items: &[Item],
-    source: &str,
-    chosen: &[String],
-) -> std::collections::BTreeSet<String> {
-    let mut authors: std::collections::BTreeSet<String> = seen.into_iter().cloned().collect();
-    authors.extend(
-        (items.iter())
-            .filter(|i| i.provider == source && !i.author.login.is_empty())
-            .map(|i| i.author.login.clone()),
-    );
-    authors.extend(chosen.iter().cloned());
-    authors
-}
-
 /// The rows of the author filter: pinned authors first, then the other
 /// choices, each part sorted. A pin stays listed even when no loaded item
 /// names it. `query` keeps the logins that contain it, case ignored.
@@ -863,27 +830,6 @@ pub fn author_rows(
             .map(|login| (login, false)),
     );
     rows
-}
-
-/// One list call per checkout, kind and author; no author asks for everyone.
-fn work_item_jobs<'a>(
-    checkouts: &'a [(&'a PathBuf, String)],
-    authors: &'a [String],
-) -> Vec<(&'a PathBuf, &'a str, &'static str, &'a str)> {
-    let authors: Vec<&str> = if authors.is_empty() {
-        vec![""]
-    } else {
-        authors.iter().map(String::as_str).collect()
-    };
-    let mut jobs = vec![];
-    for (project, repo) in checkouts {
-        for kind in ["issue", "pr"] {
-            for author in &authors {
-                jobs.push((*project, repo.as_str(), kind, *author));
-            }
-        }
-    }
-    jobs
 }
 
 fn repo_checkouts<'a>(
@@ -1116,15 +1062,15 @@ impl Service {
                     let at = projects.iter().position(|p| p.as_path() == project)?;
                     resolved[at].clone().ok()
                 });
-                let authors = if provider == "github" {
-                    state.filters.fetch_authors()
-                } else {
-                    vec![]
-                };
-                let jobs = work_item_jobs(&checkouts, &authors);
+                let jobs: Vec<(&PathBuf, &str, &str)> = checkouts
+                    .iter()
+                    .flat_map(|(project, repo)| {
+                        ["issue", "pr"].map(|kind| (*project, repo.as_str(), kind))
+                    })
+                    .collect();
                 let fetched = parallel(
                     &jobs,
-                    |(project, repo, kind, author)| -> Result<Vec<Item>, String> {
+                    |(project, repo, kind)| -> Result<Vec<Item>, String> {
                         Ok(match provider {
                             "github" => convert(github::git_github_work_items_for(
                                 project,
@@ -1133,7 +1079,6 @@ impl Service {
                                 state.filters.assigned_to_me,
                                 state.filters.fetch_state(),
                                 "",
-                                author,
                                 limit,
                             )?)?,
                             "gitlab" => convert(gitlab::gitlab_list_work_items(
@@ -1156,7 +1101,7 @@ impl Service {
                     },
                 );
                 let mut first_error: Option<String> = None;
-                for ((project, _, _, _), fetched) in jobs.iter().zip(fetched) {
+                for ((project, _, _), fetched) in jobs.iter().zip(fetched) {
                     // One kind failing (e.g. a repository with issues
                     // disabled) must not hide the other kind's rows.
                     let rows = match fetched {
@@ -1655,85 +1600,6 @@ mod notification_tests {
         assert!(filters.matches(&item("ana"), "github", ""));
         assert!(!filters.matches(&item("bo"), "github", ""));
         assert!(!filters.matches(&item(""), "github", ""));
-    }
-
-    #[test]
-    fn github_is_asked_once_per_checkout_kind_and_author() {
-        let app = PathBuf::from("/work/app");
-        let lib = PathBuf::from("/work/lib");
-        let checkouts = vec![
-            (&app, "acme/app".to_string()),
-            (&lib, "acme/lib".to_string()),
-        ];
-        let everyone = work_item_jobs(&checkouts, &[]);
-        assert_eq!(everyone.len(), 4);
-        assert!(everyone.iter().all(|(_, _, _, author)| author.is_empty()));
-        let authors = vec!["ana".to_string(), "bo".to_string()];
-        let chosen = work_item_jobs(&checkouts, &authors);
-        assert_eq!(chosen.len(), 8);
-        for repo in ["acme/app", "acme/lib"] {
-            for kind in ["issue", "pr"] {
-                for author in ["ana", "bo"] {
-                    assert!(
-                        chosen.contains(&(
-                            if repo == "acme/app" { &app } else { &lib },
-                            repo,
-                            kind,
-                            author
-                        )),
-                        "missing {repo} {kind} {author}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn author_choices_keep_authors_seen_before_the_fetch_was_narrowed() {
-        let item = |provider: &str, login: &str| Item {
-            provider: provider.into(),
-            kind: "pr".into(),
-            author: Person {
-                login: login.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        // Only ana's items are loaded now; bo was seen in an earlier fetch,
-        // cy is still chosen, and the GitLab and blank authors stay out.
-        let items = vec![
-            item("github", "ana"),
-            item("gitlab", "dee"),
-            item("github", ""),
-        ];
-        let seen = vec!["bo".to_string()];
-        let chosen = vec!["ana".to_string(), "cy".to_string()];
-        let choices = author_choices(&seen, &items, "github", &chosen);
-        assert_eq!(
-            choices.into_iter().collect::<Vec<_>>(),
-            vec!["ana", "bo", "cy"]
-        );
-    }
-
-    #[test]
-    fn fetched_authors_are_sorted_without_blanks_or_repeats() {
-        let filters = Filters {
-            authors: vec!["bo".into(), " ".into(), "ana".into(), "bo".into()],
-            ..Default::default()
-        };
-        assert_eq!(filters.fetch_authors(), vec!["ana", "bo"]);
-    }
-
-    #[test]
-    fn fetch_scope_follows_the_chosen_authors_in_any_order() {
-        let projects = vec![PathBuf::from("/work/app")];
-        let mut state = ViewState::default();
-        let everyone = state.fetch_scope(&projects);
-        state.filters.authors = vec!["bo".into(), "ana".into()];
-        let chosen = state.fetch_scope(&projects);
-        assert_ne!(everyone, chosen);
-        state.filters.authors = vec!["ana".into(), "bo".into()];
-        assert_eq!(state.fetch_scope(&projects), chosen);
     }
 
     #[test]

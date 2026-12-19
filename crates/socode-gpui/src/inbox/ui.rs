@@ -2797,16 +2797,15 @@ impl Inbox {
                 );
             }
         }
-        let project = socode_core::files::path_key(&self.service.cwd.to_string_lossy());
-        let choices = model::author_choices(
-            (self.known_authors)
-                .get(&(project, self.state.source.clone()))
-                .into_iter()
-                .flatten(),
-            &self.snapshot.items,
-            &self.state.source,
-            &f.authors,
-        );
+        // Authors of the loaded items, plus any still selected so they can be cleared.
+        let mut choices: std::collections::BTreeSet<String> = self
+            .snapshot
+            .items
+            .iter()
+            .filter(|i| i.provider == self.state.source && !i.author.login.is_empty())
+            .map(|i| i.author.login.clone())
+            .collect();
+        choices.extend(f.authors.iter().cloned());
         let pinned = self.state.pinned_authors(&self.state.source);
         if !choices.is_empty() || !pinned.is_empty() {
             let query = self.author_search.read(cx).content.to_string();
@@ -2827,8 +2826,7 @@ impl Inbox {
                 menu_row("inbox-author-any", "Anyone", f.authors.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.filters.authors.clear();
-                        // GitHub is asked for the chosen authors only.
-                        this.filters_changed(true, cx);
+                        this.filters_changed(false, cx);
                     }))
                     .into_any_element(),
             );
@@ -2882,7 +2880,7 @@ impl Inbox {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             toggle(&mut this.state.filters.authors, login.clone());
-                            this.filters_changed(true, cx);
+                            this.filters_changed(false, cx);
                         }))
                         .into_any_element(),
                 );

@@ -20,7 +20,7 @@ fn fetch_inbox(store: &Database, mono: &Mono) -> Vec<socode_core::inbox::Item> {
     let Some(cwd) = mono.projects.first() else {
         return Vec::new();
     };
-    let Some((data_dir, mut state)) = locked(store).ok().and_then(|db| {
+    let Some((data_dir, state)) = locked(store).ok().and_then(|db| {
         Some((
             db.data_dir()?.to_path_buf(),
             socode_core::inbox::ViewState::load(&db),
@@ -28,8 +28,6 @@ fn fetch_inbox(store: &Database, mono: &Mono) -> Vec<socode_core::inbox::Item> {
     }) else {
         return Vec::new();
     };
-    // The Inbox's author filter narrows the GitHub fetch; a Mono hears everyone.
-    state.filters.authors.clear();
     let service = socode_core::inbox::Service {
         data_dir,
         cwd: cwd.into(),
