@@ -1494,7 +1494,7 @@ fn fetch(request: Request) -> Loaded {
         request.today,
     );
     if let Ok(Some(view)) = &view {
-        if let Some(snapshot) = cache.board(&view.board.board_id) {
+        if let Some(snapshot) = sprint::cached_board(&cache, &view.board) {
             let me = loaded.account.as_ref().map(|a| a.id.as_str());
             loaded.views = Some(Views::of(&snapshot, me));
             loaded.schema = Some(snapshot.schema);
