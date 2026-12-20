@@ -45,7 +45,7 @@ use socode_core::integrations::{
     TrackerBinding, TrackerError,
     sprint::{self, Card, Sprint, SprintTracker, SprintView},
     start::CardLinks,
-    views::BoardView,
+    views::{BoardView, FilterLine},
     writeback,
 };
 use std::{
@@ -129,10 +129,17 @@ pub(super) struct Views {
     pub keeps: HashMap<String, HashSet<String>>,
     /// Views with rules the board cannot apply.
     pub partial: HashSet<String>,
+    /// View id → its filter as people read it.
+    pub rules: HashMap<String, Vec<FilterLine>>,
 }
 
 impl Views {
-    fn of(snapshot: &socode_core::integrations::BoardSnapshot, me: Option<&str>) -> Self {
+    /// `names` names linked items the cards may not link to (the sprints).
+    fn of(
+        snapshot: &socode_core::integrations::BoardSnapshot,
+        me: Option<&str>,
+        names: &[(String, String)],
+    ) -> Self {
         let schema = &snapshot.schema;
         let list = schema.views.clone().unwrap_or_default();
         let keeps = list
@@ -150,10 +157,18 @@ impl Views {
             .filter(|v| v.filter.partial(schema))
             .map(|v| v.id.clone())
             .collect();
+        let rules = (list.iter())
+            .filter(|v| !v.filter.is_empty() || v.filter.unreadable)
+            .map(|v| {
+                let lines = v.filter.describe(schema, &snapshot.items, names);
+                (v.id.clone(), lines)
+            })
+            .collect();
         Self {
             list,
             keeps,
             partial,
+            rules,
         }
     }
 }
@@ -1496,7 +1511,10 @@ fn fetch(request: Request) -> Loaded {
     if let Ok(Some(view)) = &view {
         if let Some(snapshot) = cache.board(&view.board.board_id) {
             let me = loaded.account.as_ref().map(|a| a.id.as_str());
-            loaded.views = Some(Views::of(&snapshot, me));
+            let names: Vec<(String, String)> = (view.sprints.iter())
+                .map(|s| (s.id.clone(), s.name.clone()))
+                .collect();
+            loaded.views = Some(Views::of(&snapshot, me, &names));
             loaded.schema = Some(snapshot.schema);
         }
         if request.backlog {

@@ -186,6 +186,178 @@ impl ViewFilter {
     }
 }
 
+/// One line of a view's filter as people read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilterLine {
+    /// The rules after it, up to the next heading, are joined this way.
+    Heading(Join),
+    Rule {
+        /// The column's title: `Status`.
+        column: String,
+        /// What the rule asks of it: `is not Done`.
+        text: String,
+        /// The board applies it too; otherwise only monday.com does.
+        applied: bool,
+    },
+}
+
+impl ViewFilter {
+    /// The filter as lines: the groups and search first, then its rules,
+    /// then each nested group under its own heading. Ids are named from
+    /// the schema, from `names` (item id → name, e.g. sprints) and from the
+    /// linked items and people in `items`.
+    pub fn describe(
+        &self,
+        schema: &BoardSchema,
+        items: &[WorkItem],
+        names: &[(String, String)],
+    ) -> Vec<FilterLine> {
+        let mut lines = Vec::new();
+        self.describe_into(schema, items, names, true, &mut lines);
+        lines
+    }
+
+    fn describe_into(
+        &self,
+        schema: &BoardSchema,
+        items: &[WorkItem],
+        names: &[(String, String)],
+        top: bool,
+        lines: &mut Vec<FilterLine>,
+    ) {
+        let rule = |column: &str, text: String, applied: bool| FilterLine::Rule {
+            column: column.to_owned(),
+            text,
+            applied,
+        };
+        if !self.groups.is_empty() {
+            let groups: Vec<String> = (self.groups.iter())
+                .map(|id| group_title(schema, id))
+                .collect();
+            lines.push(rule("Group", format!("is {}", groups.join(" or ")), true));
+        }
+        if let Some(text) = self.text.as_deref().map(str::trim) {
+            if !text.is_empty() {
+                lines.push(rule("Name", format!("contains \"{text}\""), true));
+            }
+        }
+        if self.unreadable {
+            lines.push(rule("Other settings", "cannot be read here".into(), false));
+        }
+        let parts = self.rules.len() + self.nested.len();
+        if parts > 1 && (self.join == Join::Or || !top) {
+            lines.push(FilterLine::Heading(self.join));
+        }
+        for r in &self.rules {
+            let values: Vec<String> = (r.values.iter())
+                .map(|v| value_name(schema, items, names, &r.column, v))
+                .collect();
+            lines.push(rule(
+                &column_title(schema, &r.column),
+                rule_text(r.op, column_kind(schema, &r.column), &values),
+                supported(r, schema),
+            ));
+        }
+        for nested in &self.nested {
+            nested.describe_into(schema, items, names, false, lines);
+        }
+    }
+}
+
+fn column_title(schema: &BoardSchema, column: &str) -> String {
+    match column {
+        "group" | "group_id" => "Group".into(),
+        "name" => "Name".into(),
+        _ => schema
+            .column(column)
+            .map_or_else(|| column.to_owned(), |c| c.title.clone()),
+    }
+}
+
+fn group_title(schema: &BoardSchema, id: &str) -> String {
+    (schema.groups.iter())
+        .find(|g| g.id == id)
+        .map_or_else(|| id.to_owned(), |g| g.title.clone())
+}
+
+/// A rule's value as people read it: a label, a group, a person or a
+/// linked item's name; the value itself when nothing names it.
+fn value_name(
+    schema: &BoardSchema,
+    items: &[WorkItem],
+    names: &[(String, String)],
+    column: &str,
+    value: &str,
+) -> String {
+    if matches!(column, "group" | "group_id") {
+        return group_title(schema, value);
+    }
+    let named = match column_kind(schema, column) {
+        "status" => {
+            status_label(schema, column, value).map(|label| label.unwrap_or("empty").to_owned())
+        }
+        "dropdown" => dropdown_label(schema, column, value).map(str::to_owned),
+        "people" | "multiple-person" => {
+            if value == "assigned_to_me" {
+                Some("me".into())
+            } else {
+                let id = value.strip_prefix("person-").unwrap_or(value);
+                items
+                    .iter()
+                    .flat_map(|item| &item.people)
+                    .filter(|p| p.column == column && p.people.len() == p.names.len())
+                    .find_map(|p| {
+                        let at = p.people.iter().position(|person| person == id)?;
+                        p.names.get(at).cloned()
+                    })
+            }
+        }
+        _ => names
+            .iter()
+            .find(|(id, _)| id == value)
+            .map(|(_, name)| name.clone())
+            .or_else(|| linked_name(items, column, value)),
+    };
+    named.unwrap_or_else(|| value.to_owned())
+}
+
+/// A linked item's name, from a card that links to it.
+fn linked_name(items: &[WorkItem], column: &str, id: &str) -> Option<String> {
+    items.iter().find_map(|item| {
+        let cell = item.cell(column)?;
+        let at = cell.ids.iter().position(|linked| linked == id)?;
+        let texts: Vec<&str> = cell.text.split(", ").collect();
+        (texts.len() == cell.ids.len()).then(|| texts[at].to_owned())
+    })
+}
+
+fn rule_text(op: Op, kind: &str, values: &[String]) -> String {
+    let date = kind == "date";
+    let first = values.first().map_or("", String::as_str);
+    match op {
+        Op::AnyOf => format!("is {}", values.join(" or ")),
+        Op::NotAnyOf if values.len() > 1 => format!("is none of {}", values.join(", ")),
+        Op::NotAnyOf => format!("is not {first}"),
+        Op::IsEmpty => "is empty".into(),
+        Op::IsNotEmpty => "is not empty".into(),
+        Op::ContainsText => format!("contains \"{}\"", values.join(" ")),
+        Op::NotContainsText => format!("does not contain \"{}\"", values.join(" ")),
+        Op::GreaterThan if date => format!("is after {first}"),
+        Op::GreaterThan => format!("is more than {first}"),
+        Op::GreaterThanOrEquals if date => format!("is on or after {first}"),
+        Op::GreaterThanOrEquals => format!("is at least {first}"),
+        Op::LowerThan if date => format!("is before {first}"),
+        Op::LowerThan => format!("is less than {first}"),
+        Op::LowerThanOrEqual if date => format!("is on or before {first}"),
+        Op::LowerThanOrEqual => format!("is at most {first}"),
+        Op::Between => match values {
+            [low, high, ..] => format!("is between {low} and {high}"),
+            _ => format!("is between {first}"),
+        },
+        Op::Other => "has a rule SOCode cannot read".into(),
+    }
+}
+
 /// What an item holds in `column`, for the matcher.
 enum Value_<'a> {
     Status(Option<&'a str>),
@@ -935,5 +1107,109 @@ mod tests {
         assert!(filter.matches(&it, &schema, None));
         it.cells[0].text = "1".into();
         assert!(!filter.matches(&it, &schema, None));
+    }
+
+    #[test]
+    fn a_filter_reads_as_lines_with_its_ids_named() {
+        let mut schema = schema();
+        schema.dropdown_ids = vec![("type".into(), vec![("4".into(), "Platform".into())])];
+        schema.columns.push(Column {
+            id: "sprint".into(),
+            title: "Sprint".into(),
+            kind: "board_relation".into(),
+        });
+        schema.groups = vec![Group {
+            id: "topics".into(),
+            title: "This week".into(),
+            color: None,
+        }];
+        let mut linked = item("1", None, &["7"], "topics");
+        linked.cells.push(crate::integrations::Cell {
+            column: "sprint".into(),
+            kind: "board_relation".into(),
+            text: "Sprint 3, Sprint 4".into(),
+            ids: vec!["903".into(), "904".into()],
+        });
+        let filter = ViewFilter {
+            groups: vec!["topics".into()],
+            rules: vec![
+                Rule {
+                    column: "type".into(),
+                    op: Op::AnyOf,
+                    values: vec!["4".into()],
+                },
+                Rule {
+                    column: "status".into(),
+                    op: Op::NotAnyOf,
+                    values: vec!["1".into()],
+                },
+                Rule {
+                    column: "sprint".into(),
+                    op: Op::AnyOf,
+                    values: vec!["904".into(), "905".into()],
+                },
+            ],
+            nested: vec![ViewFilter {
+                join: Join::Or,
+                rules: vec![
+                    Rule {
+                        column: "person".into(),
+                        op: Op::AnyOf,
+                        values: vec!["assigned_to_me".into(), "person-7".into()],
+                    },
+                    Rule {
+                        column: "due".into(),
+                        op: Op::Other,
+                        values: vec!["TODAY".into()],
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let rule = |column: &str, text: &str, applied: bool| FilterLine::Rule {
+            column: column.into(),
+            text: text.into(),
+            applied,
+        };
+        let names = [("905".to_owned(), "Sprint 5".to_owned())];
+        assert_eq!(
+            filter.describe(&schema, &[linked], &names),
+            [
+                rule("Group", "is This week", true),
+                rule("Type", "is Platform", true),
+                rule("Status", "is not Done", true),
+                rule("Sprint", "is Sprint 4 or Sprint 5", false),
+                FilterLine::Heading(Join::Or),
+                rule("Owner", "is me or User 7", true),
+                rule("Due", "has a rule SOCode cannot read", false),
+            ]
+        );
+
+        // An Or filter says so first; unknown ids stay as they are.
+        let either = ViewFilter {
+            join: Join::Or,
+            rules: vec![
+                Rule {
+                    column: "status".into(),
+                    op: Op::AnyOf,
+                    values: vec!["2".into(), "5".into()],
+                },
+                Rule {
+                    column: "type".into(),
+                    op: Op::NotAnyOf,
+                    values: vec!["4".into(), "9".into()],
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            either.describe(&schema, &[], &[]),
+            [
+                FilterLine::Heading(Join::Or),
+                rule("Status", "is Stuck or empty", true),
+                rule("Type", "is none of Platform, 9", false),
+            ]
+        );
     }
 }

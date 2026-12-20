@@ -701,6 +701,53 @@ fn monday_views_filter_the_board_and_a_pinned_view_opens_by_default(cx: &mut Tes
 }
 
 #[gpui::test]
+fn a_views_filter_shows_rule_by_rule(cx: &mut TestAppContext) {
+    use socode_core::integrations::views::FilterLine;
+    let seeded = seed();
+    seed_views(&seeded);
+    let (window, mut visual) = open(cx);
+    show(window, &mut visual, &seeded, Some(seeded.project_dir()));
+    visual.refresh().unwrap();
+    assert!(
+        visual.debug_bounds("sprint-view-rules").is_none(),
+        "All has no filter"
+    );
+    click(&mut visual, "sprint-view-12");
+    assert!(visual.debug_bounds("sprint-view-partial").is_none());
+    click(&mut visual, "sprint-view-rules");
+    assert!(visual.debug_bounds("sprint-menu-rule-0").is_some());
+    let rules = window
+        .update(&mut visual, |board, _, _| board.views.rules["12"].clone())
+        .unwrap();
+    assert!(
+        matches!(&rules[..], [FilterLine::Rule { text, applied: true, .. }] if text == "is not Done"),
+        "{rules:?}"
+    );
+    // A rule is read only: the menu stays.
+    click(&mut visual, "sprint-menu-rule-0");
+    let open = window
+        .update(&mut visual, |board, _, _| board.menu.is_some())
+        .unwrap();
+    assert!(open);
+    // A rule left to monday.com says so on the chip and its row.
+    window
+        .update(&mut visual, |board, _, cx| {
+            board.menu = None;
+            board.choose_view(Some("13".into()), cx);
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("sprint-view-partial").is_some());
+    let rules = window
+        .update(&mut visual, |board, _, _| board.views.rules["13"].clone())
+        .unwrap();
+    assert!(
+        matches!(&rules[..], [FilterLine::Rule { applied: false, .. }]),
+        "{rules:?}"
+    );
+}
+
+#[gpui::test]
 fn lanes_reorder_hide_and_reset_and_the_order_is_saved(cx: &mut TestAppContext) {
     let seeded = seed();
     let (window, mut visual) = open(cx);

@@ -5,12 +5,15 @@
 use super::{Event, SprintBoardView, caption, card, menus, model};
 use crate::theme::*;
 use gpui::{
-    AnyElement, Context, Focusable, FontWeight, Hsla, Role, SharedString, Window, div, prelude::*,
-    px, relative, rgb,
+    AnyElement, ClickEvent, Context, Focusable, FontWeight, Hsla, Role, SharedString, Window, div,
+    prelude::*, px, relative, rgb,
 };
-use socode_core::integrations::{sprint::SprintState, views::ViewKind};
+use socode_core::integrations::{
+    sprint::SprintState,
+    views::{FilterLine, ViewKind},
+};
 
-fn amber() -> Hsla {
+pub(super) fn amber() -> Hsla {
     rgb(0xf59e0b).into()
 }
 
@@ -392,6 +395,13 @@ pub(super) fn view_tabs(
     let partial = current
         .as_ref()
         .is_some_and(|id| view.views.partial.contains(id));
+    // The shown view's monday.com filter, as a count of its rules.
+    let rules = current.clone().and_then(|id| {
+        let count = (view.views.rules.get(&id)?.iter())
+            .filter(|l| matches!(l, FilterLine::Rule { .. }))
+            .count();
+        (count > 0).then_some((id, count))
+    });
     let tab = |ix: usize,
                id: Option<String>,
                name: String,
@@ -496,28 +506,51 @@ pub(super) fn view_tabs(
                     .gap_1()
                     .children(tabs),
             )
-            .when(partial, |d| {
+            .when_some(rules, |d, (id, count)| {
+                let ink = if partial { amber() } else { content(0.6) };
                 d.child(
                     div()
-                        .id("sprint-view-partial")
-                        .debug_selector(|| "sprint-view-partial".into())
-                        .tooltip(tip(
-                            "Some of this view's rules (relative dates, dropdowns, teams) \
-                             cannot be applied here, so the board may show more cards than \
-                             monday.com does.",
-                        ))
+                        .id("sprint-view-rules")
+                        .debug_selector(|| "sprint-view-rules".into())
+                        .when(partial, |d| {
+                            d.debug_selector(|| "sprint-view-partial".into())
+                        })
+                        .role(Role::Button)
+                        .aria_label("View filter")
+                        .tooltip(tip(if partial {
+                            "This view's monday.com filter. Some of its rules cannot be \
+                             applied here, so the board may show more cards than \
+                             monday.com does."
+                        } else {
+                            "This view's monday.com filter"
+                        }))
                         .flex_shrink_0()
                         .h(px(22.))
                         .px_2()
                         .rounded_full()
-                        .bg(amber().opacity(0.12))
+                        .bg(if partial {
+                            amber().opacity(0.12)
+                        } else {
+                            content(0.06)
+                        })
                         .flex()
                         .items_center()
                         .gap_1()
                         .text_size(px(11.))
-                        .text_color(amber())
-                        .child(icon("alert-circle", 12.).text_color(amber()))
-                        .child("Partially applied"),
+                        .text_color(ink)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(content(0.1)))
+                        .child(
+                            icon(if partial { "alert-circle" } else { "sliders" }, 12.)
+                                .text_color(ink),
+                        )
+                        .child(format!(
+                            "View filter · {count} rule{}",
+                            if count == 1 { "" } else { "s" }
+                        ))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                            this.open_menu_at(menus::Kind::View(id.clone()), event.position(), cx);
+                        })),
                 )
             })
             .into_any_element(),
