@@ -43,7 +43,7 @@ use gpui::{
 use socode_core::integrations::{
     self as integrations, Account, BoardSchema, Cache, Container, Provider, StatusCell, StatusKey,
     TrackerBinding, TrackerError, WorkItem,
-    sprint::{self, Card, Sprint, SprintTracker, SprintView},
+    sprint::{self, Card, Lane, Sprint, SprintTracker, SprintView},
     start::CardLinks,
     views::{BoardView, FilterLine},
     writeback,
@@ -234,6 +234,8 @@ pub(crate) struct SprintBoardView {
     filters: Filters,
     /// Lane titles folded to a strip.
     collapsed: BTreeSet<String>,
+    /// Empty lanes opened by hand, which stay open.
+    opened: BTreeSet<String>,
     views: Views,
     /// The monday view shown; `None` is "All".
     view: Option<String>,
@@ -345,6 +347,7 @@ impl SprintBoardView {
             reveal: None,
             filters: Filters::default(),
             collapsed: BTreeSet::new(),
+            opened: BTreeSet::new(),
             views: Views::default(),
             view: None,
             view_key: None,
@@ -625,13 +628,37 @@ impl SprintBoardView {
 
     /// Whether `card` shows: the toolbar's filters and the monday view.
     pub(super) fn keeps(&self, card: &Card) -> bool {
-        self.filters.matches(card, self.me())
-            && self.view.as_ref().is_none_or(|view| {
-                self.views
-                    .keeps
-                    .get(view)
-                    .is_none_or(|ids| ids.contains(&card.id))
-            })
+        self.filters.matches(card, self.me()) && self.in_view(card)
+    }
+
+    /// Whether the monday view shown keeps `card`.
+    fn in_view(&self, card: &Card) -> bool {
+        self.view.as_ref().is_none_or(|view| {
+            self.views
+                .keeps
+                .get(view)
+                .is_none_or(|ids| ids.contains(&card.id))
+        })
+    }
+
+    /// Whether `lane` shows as a strip: folded by hand, or empty in the
+    /// monday view (the toolbar's search and filters do not count, so
+    /// typing does not fold lanes) while some lane has cards and the
+    /// lane was not opened by hand.
+    pub(super) fn folded(&self, lane: &Lane) -> bool {
+        let title = lane.title();
+        if self.collapsed.contains(title) {
+            return true;
+        }
+        if self.prefs.show_empty_lanes || self.opened.contains(title) {
+            return false;
+        }
+        let empty = |l: &Lane| !l.cards.iter().any(|c| self.in_view(c));
+        empty(lane)
+            && self
+                .data
+                .as_ref()
+                .is_some_and(|d| d.board.lanes.iter().any(|l| !empty(l)))
     }
 
     /// Opens the pinned view the first time a board shows, and falls back
@@ -1177,7 +1204,7 @@ impl SprintBoardView {
             .into_iter()
             .map(|ix| {
                 let lane = &data.board.lanes[ix];
-                if self.collapsed.contains(lane.title()) {
+                if self.folded(lane) {
                     return Vec::new();
                 }
                 lane.cards

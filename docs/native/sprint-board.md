@@ -260,10 +260,15 @@ Dev tab (docs/native/modes.md).
   `labels_positions_v2` in `settings_str`); when monday did not state one,
   a usual workflow (not started and backlog, to do, other, in progress,
   review and test, stuck and blocked, done). Lane headers drag to reorder;
-  a header's menu has Move left, Move right, Fold, Hide lane, the hidden
-  lanes to show again and Reset to monday's order. The arrangement is
-  saved per board by lane title (`SprintPrefs::lanes`); a strip after the
-  lanes lists hidden ones. Cards show ID, title,
+  a header's menu has Move left, Move right, Fold, Fold empty lanes, Hide
+  lane, the hidden lanes to show again and Reset to monday's order. The
+  arrangement is saved per board by lane title (`SprintPrefs::lanes`); a
+  strip after the lanes lists hidden ones. A lane the shown monday view
+  leaves empty folds on its own (`SprintBoardView::folded`; the toolbar's
+  search and filters do not count, and nothing folds while every lane is
+  empty) until opened by hand; "Fold empty lanes" turns that off
+  (`SprintPrefs::show_empty_lanes`). A card dropped on a strip goes to
+  that lane's end. Cards show ID, title,
   priority, type/epic, due date (red when overdue), subitems, points, people
   and a branch glyph when the card-link store has a chat on them. Arrows
   move the selection, Enter opens it, Escape clears.

@@ -138,7 +138,9 @@ impl SprintBoardView {
         let at = shown
             .iter()
             .position(|ix| data.board.lanes[*ix].title() == title);
-        let folded = self.collapsed.contains(title);
+        let folded = (data.board.lanes.iter())
+            .find(|l| l.title() == title)
+            .is_some_and(|lane| self.folded(lane));
         let mut entries = vec![Entry::Header(title.to_owned())];
         if at.is_some_and(|at| at > 0) {
             entries.push(Entry::Item(Item {
@@ -159,6 +161,11 @@ impl SprintBoardView {
                 "fold-vertical"
             }),
             ..Item::new("fold", if folded { "Unfold" } else { "Fold" })
+        }));
+        entries.push(Entry::Item(Item {
+            glyph: Some("fold-vertical"),
+            checked: !self.prefs.show_empty_lanes,
+            ..Item::new("fold-empty", "Fold empty lanes")
         }));
         entries.push(Entry::Item(Item {
             glyph: Some("minus"),
@@ -431,6 +438,7 @@ impl SprintBoardView {
                 "left" => self.nudge_lane(&title, -1, cx),
                 "right" => self.nudge_lane(&title, 1, cx),
                 "fold" => self.toggle_lane(title, cx),
+                "fold-empty" => self.toggle_fold_empty(cx),
                 "hide" => self.hide_lane(&title, true, cx),
                 "reset" => self.reset_lanes(cx),
                 other => {

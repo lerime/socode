@@ -1128,3 +1128,107 @@ fn the_title_and_description_edit_in_place(cx: &mut TestAppContext) {
         "the drawer stays open"
     );
 }
+
+#[gpui::test]
+fn empty_lanes_fold_open_by_hand_and_take_a_dragged_card(cx: &mut TestAppContext) {
+    let seeded = seed();
+    seed_views(&seeded);
+    let (window, mut visual) = open(cx);
+    show(window, &mut visual, &seeded, Some(seeded.project_dir()));
+    let done = window
+        .update(&mut visual, |board, _, _| {
+            let lanes = &board.data.as_ref().unwrap().board.lanes;
+            lanes.iter().position(|l| l.title() == "Done").unwrap()
+        })
+        .unwrap();
+    let folded = |visual: &mut VisualTestContext| {
+        window
+            .update(visual, |board, _, _| {
+                board.folded(&board.data.as_ref().unwrap().board.lanes[done])
+            })
+            .unwrap()
+    };
+    assert!(!folded(&mut visual), "All has a done card");
+    // "Not done" leaves the Done lane empty: it folds.
+    click(&mut visual, "sprint-view-12");
+    assert!(folded(&mut visual));
+    let strip: &'static str = format!("sprint-lane-folded-{done}").leak();
+    assert!(visual.debug_bounds(strip).is_some());
+    // The search does not fold lanes.
+    window
+        .update(&mut visual, |board, _, cx| {
+            board.filters.query = "nothing matches this".into();
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    let todo = window
+        .update(&mut visual, |board, _, _| {
+            let lanes = &board.data.as_ref().unwrap().board.lanes;
+            let ix = lanes.iter().position(|l| l.title() == "To do").unwrap();
+            board.folded(&lanes[ix])
+        })
+        .unwrap();
+    assert!(!todo, "a lane the search empties stays open");
+    window
+        .update(&mut visual, |board, _, cx| {
+            board.filters.query.clear();
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+    // A card dragged over the strip would go to the lane's end.
+    let card = visual.debug_bounds("sprint-card-1").unwrap().center();
+    let over = visual.debug_bounds(strip).unwrap().center();
+    visual.simulate_mouse_down(card, gpui::MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(
+        card + gpui::point(px(12.), px(12.)),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    visual.simulate_mouse_move(over, gpui::MouseButton::Left, Default::default());
+    visual.run_until_parked();
+    let target = window
+        .update(&mut visual, |board, _, _| board.drag.target.clone())
+        .unwrap();
+    assert_eq!(
+        target,
+        Some(super::lanes::Target {
+            lane: done,
+            row: None,
+            index: 0,
+        })
+    );
+    // Let go away from the board: nothing moves.
+    window
+        .update(&mut visual, |board, _, cx| {
+            board.drag = Default::default();
+            cx.notify();
+        })
+        .unwrap();
+    visual.simulate_mouse_up(
+        gpui::point(px(4.), px(4.)),
+        gpui::MouseButton::Left,
+        Default::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(lane_of(window, &mut visual, "1"), Some(0));
+    // Opened by hand, it stays open.
+    click(&mut visual, strip);
+    assert!(!folded(&mut visual));
+    click(&mut visual, "sprint-view-all");
+    click(&mut visual, "sprint-view-12");
+    assert!(!folded(&mut visual));
+    // "Fold empty lanes" off is saved, and on again folds it.
+    window
+        .update(&mut visual, |board, _, cx| board.toggle_fold_empty(cx))
+        .unwrap();
+    let prefs = window
+        .update(&mut visual, |board, _, _| board.prefs.clone())
+        .unwrap();
+    assert!(prefs.show_empty_lanes);
+    window
+        .update(&mut visual, |board, _, cx| board.toggle_fold_empty(cx))
+        .unwrap();
+    assert!(folded(&mut visual), "on again, hand-opened lanes fold too");
+}

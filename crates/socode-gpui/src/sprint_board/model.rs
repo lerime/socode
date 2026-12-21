@@ -73,6 +73,9 @@ pub(crate) struct SprintPrefs {
     /// ("Hide Sprint" in the mode menu).
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden: BTreeSet<String>,
+    /// Empty lanes stay open (the lane menu's "Fold empty lanes" off).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_empty_lanes: bool,
     /// View id → the view's rules turned off here (the view filter menu).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub skipped_rules: BTreeMap<String, SkippedRules>,
