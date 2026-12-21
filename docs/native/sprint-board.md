@@ -176,7 +176,8 @@ entry point:
 Entry points: the command palette (**Sprint: Open Board**, **Sprint: Toggle
 My Sprint Panel**, **Sprint: Refresh**, which asks monday.com for the board
 and the panel at once), View → Sprint Board and View → My Sprint in the
-menu bar, the Inbox's "Show on Sprint board" and an old monday note.
+menu bar, the Inbox's "Show on Sprint board", an old monday note, and the
+**Sprint mode** row of Settings → Integrations → Project board.
 
 ## My sprint
 
@@ -447,6 +448,11 @@ status mapping and the PR write-back. Each tracker keeps its own binding in
 the project's file, so switching back finds the old one; saving one makes
 the project work from it (`ProjectIntegrations::set_binding`). A project
 opens on its tracker, else the first one connected.
+
+For the project in front, a **Sprint mode** row says where Sprint shows and
+has **Show Sprint** (Sprint hidden or never picked: shows it and opens it,
+or the board's picker without a board) or **Open Sprint board** (already on
+the bar). Searching Settings for "sprint" finds the section.
 
 For monday.com the section adds, under the status mapping (a Linear
 team's sprints are its cycles, so it has none of these):

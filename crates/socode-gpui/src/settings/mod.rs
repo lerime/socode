@@ -95,6 +95,8 @@ pub(crate) struct SettingsContext {
     pub inbox_connections: HashMap<String, (bool, String)>,
     /// The monday.com boards the Inbox follows (its `ViewState.monday_boards`).
     pub monday_boards: Vec<String>,
+    /// The mode bar shows Sprint for the project in front (`cwd`).
+    pub sprint_on_bar: bool,
     /// The app database, for the Worktrees page's preferences and metadata.
     pub store: Option<SettingsStore>,
 }
@@ -128,6 +130,7 @@ impl PartialEq for SettingsContext {
             && self.catalogs == other.catalogs
             && self.inbox_connections == other.inbox_connections
             && self.monday_boards == other.monday_boards
+            && self.sprint_on_bar == other.sprint_on_bar
     }
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +151,9 @@ pub(crate) enum SettingsEvent {
     MondayBoards(Vec<String>),
     /// A project's `.socode/integrations.json` changed: the Inbox lists again.
     IntegrationsChanged,
+    /// Settings → Integrations "Show Sprint" / "Open Sprint board": the
+    /// project in front's sprint, on the mode bar.
+    OpenSprint,
     Changed(Box<Preferences>),
     Section(Section),
     ChooseBackground,
