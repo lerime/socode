@@ -527,6 +527,52 @@ mod tests {
     use gpui::TestAppContext;
 
     #[gpui::test]
+    fn find_puts_the_cursor_in_the_settings_search(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::shell::bind_keys(cx);
+        });
+        let (window, _, _) = window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_settings(Section::General, w, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.refresh().unwrap();
+        let m = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        let focused = |visual: &mut gpui::VisualTestContext| {
+            window
+                .update(visual, |shell, w, cx| {
+                    shell
+                        .settings
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .search_focused(w, cx)
+                })
+                .unwrap()
+        };
+        assert!(!focused(visual));
+        visual.simulate_keystrokes(&format!("{m}-f"));
+        assert!(focused(visual), "from Settings");
+        // After a pick in the nav, which sits outside Settings.
+        let nav = visual
+            .debug_bounds("settings-nav-integrations")
+            .expect("the nav is drawn");
+        visual.simulate_click(nav.center(), gpui::Modifiers::none());
+        visual.run_until_parked();
+        assert!(!focused(visual));
+        visual.simulate_keystrokes(&format!("{m}-f"));
+        assert!(focused(visual), "after a nav click");
+    }
+
+    #[gpui::test]
     fn settings_changes_browser_users_and_asks_before_removing_one(cx: &mut TestAppContext) {
         use crate::modes::{AppMode, BrowseTint};
         cx.update(|cx| cx.set_reduce_motion(true));

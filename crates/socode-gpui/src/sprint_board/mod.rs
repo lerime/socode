@@ -1176,6 +1176,11 @@ impl SprintBoardView {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.inputs.search.focus_handle(cx).is_focused(window)
+    }
+
     fn on_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.inputs.search.focus_handle(cx), cx);
         cx.notify();

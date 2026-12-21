@@ -47,11 +47,27 @@ use crate::{
     theme::*,
 };
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseMoveEvent, Role, ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding,
+    MouseButton, MouseMoveEvent, Role, ScrollHandle, SharedString, Subscription, Task, Window,
+    actions, div, prelude::*, px,
 };
 use std::{cell::RefCell, collections::HashMap, time::Duration};
+
+actions!(settings, [FindSetting]);
+
+/// ⌘F (Ctrl+F) puts the cursor in the settings search.
+pub(crate) fn bind(cx: &mut App) {
+    let m = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    cx.bind_keys([KeyBinding::new(
+        &format!("{m}-f"),
+        FindSetting,
+        Some("SettingsView"),
+    )]);
+}
 
 /// What Settings shows about the workspace around it.
 #[derive(Clone, Debug, Default)]
@@ -805,6 +821,15 @@ impl SettingsView {
 
     /// The settings search: atop the settings nav, or in the header while
     /// the nav is collapsed.
+    pub(crate) fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.search.focus_handle(cx), cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search.focus_handle(cx).is_focused(window)
+    }
+
     pub(crate) fn search_field(&mut self, in_nav: bool, cx: &mut Context<Self>) -> AnyElement {
         let results = model::search(&self.search_query, cx.compositor_name());
         let open = !self.search_query.trim().is_empty();
@@ -1193,6 +1218,9 @@ impl Render for SettingsView {
                 &self.focus
             })
             .key_context("SettingsView")
+            .on_action(cx.listener(|this, _: &FindSetting, window, cx| {
+                this.focus_search(window, cx);
+            }))
             .size_full()
             .min_w_0()
             .min_h_0()
