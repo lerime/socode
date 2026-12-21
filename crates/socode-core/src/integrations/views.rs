@@ -198,7 +198,18 @@ pub enum FilterLine {
         text: String,
         /// The board applies it too; otherwise only monday.com does.
         applied: bool,
+        /// The rule's [`Rule::key`], for turning it off here; `None` for
+        /// the groups, the search and unread settings.
+        key: Option<String>,
     },
+}
+
+impl Rule {
+    /// The rule itself (column, operator, values), which stays the same
+    /// when other rules of the view change.
+    pub fn key(&self) -> String {
+        format!("{}|{:?}|{}", self.column, self.op, self.values.join(","))
+    }
 }
 
 impl ViewFilter {
@@ -229,6 +240,7 @@ impl ViewFilter {
             column: column.to_owned(),
             text,
             applied,
+            key: None,
         };
         if !self.groups.is_empty() {
             let groups: Vec<String> = (self.groups.iter())
@@ -252,14 +264,34 @@ impl ViewFilter {
             let values: Vec<String> = (r.values.iter())
                 .map(|v| value_name(schema, items, names, &r.column, v))
                 .collect();
-            lines.push(rule(
-                &column_title(schema, &r.column),
-                rule_text(r.op, column_kind(schema, &r.column), &values),
-                supported(r, schema),
-            ));
+            lines.push(FilterLine::Rule {
+                column: column_title(schema, &r.column),
+                text: rule_text(r.op, column_kind(schema, &r.column), &values),
+                applied: supported(r, schema),
+                key: Some(r.key()),
+            });
         }
         for nested in &self.nested {
             nested.describe_into(schema, items, names, false, lines);
+        }
+    }
+
+    /// The filter without the rules whose [`Rule::key`] is in `skip`, at
+    /// any depth; a nested group left with nothing goes too.
+    pub fn without(&self, skip: &std::collections::BTreeSet<String>) -> ViewFilter {
+        if skip.is_empty() {
+            return self.clone();
+        }
+        ViewFilter {
+            rules: (self.rules.iter())
+                .filter(|r| !skip.contains(&r.key()))
+                .cloned()
+                .collect(),
+            nested: (self.nested.iter())
+                .map(|n| n.without(skip))
+                .filter(|n| !n.is_empty() || n.unreadable)
+                .collect(),
+            ..self.clone()
         }
     }
 }
@@ -1171,10 +1203,31 @@ mod tests {
             column: column.into(),
             text: text.into(),
             applied,
+            key: None,
+        };
+        // Keys are checked on their own below.
+        let unkeyed = |lines: Vec<FilterLine>| -> Vec<FilterLine> {
+            lines
+                .into_iter()
+                .map(|line| match line {
+                    FilterLine::Rule {
+                        column,
+                        text,
+                        applied,
+                        ..
+                    } => FilterLine::Rule {
+                        column,
+                        text,
+                        applied,
+                        key: None,
+                    },
+                    heading => heading,
+                })
+                .collect()
         };
         let names = [("905".to_owned(), "Sprint 5".to_owned())];
         assert_eq!(
-            filter.describe(&schema, &[linked], &names),
+            unkeyed(filter.describe(&schema, &[linked.clone()], &names)),
             [
                 rule("Group", "is This week", true),
                 rule("Type", "is Platform", true),
@@ -1204,12 +1257,70 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            either.describe(&schema, &[], &[]),
+            unkeyed(either.describe(&schema, &[], &[])),
             [
                 FilterLine::Heading(Join::Or),
                 rule("Status", "is Stuck or empty", true),
                 rule("Type", "is none of Platform, 9", false),
             ]
         );
+    }
+
+    #[test]
+    fn rules_turned_off_by_key_leave_the_filter_at_any_depth() {
+        let schema = schema();
+        let not_done = Rule {
+            column: "status".into(),
+            op: Op::NotAnyOf,
+            values: vec!["1".into()],
+        };
+        let mine = Rule {
+            column: "person".into(),
+            op: Op::AnyOf,
+            values: vec!["person-7".into()],
+        };
+        let filter = ViewFilter {
+            rules: vec![not_done.clone()],
+            nested: vec![
+                ViewFilter {
+                    join: Join::Or,
+                    rules: vec![mine.clone()],
+                    ..Default::default()
+                },
+                ViewFilter {
+                    groups: vec!["topics".into()],
+                    rules: vec![mine.clone()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let keys: Vec<Option<String>> = (filter.describe(&schema, &[], &[]).into_iter())
+            .filter_map(|line| match line {
+                FilterLine::Rule { key, .. } => Some(key),
+                FilterLine::Heading(_) => None,
+            })
+            .collect();
+        assert_eq!(keys[0], Some(not_done.key()));
+        assert_eq!(keys[1], Some(mine.key()));
+        assert_eq!(
+            keys[2..],
+            [None, Some(mine.key())],
+            "a group line has no key"
+        );
+
+        let done = item("1", Some("Done"), &["7"], "topics");
+        assert!(!filter.matches(&done, &schema, None));
+        let skip = [not_done.key()].into_iter().collect();
+        let open = filter.without(&skip);
+        assert!(open.matches(&done, &schema, None), "done cards come back");
+        assert_eq!(open.nested.len(), 2);
+        // A nested group emptied of rules goes, unless it keeps groups.
+        let all = [not_done.key(), mine.key()].into_iter().collect();
+        let bare = filter.without(&all);
+        assert!(bare.rules.is_empty());
+        assert_eq!(bare.nested.len(), 1);
+        assert_eq!(bare.nested[0].groups, ["topics"]);
+        assert_eq!(filter.without(&Default::default()), filter);
     }
 }

@@ -396,12 +396,21 @@ pub(super) fn view_tabs(
     let partial = current
         .as_ref()
         .is_some_and(|id| view.views.partial.contains(id));
-    // The shown view's monday.com filter, as a count of its rules.
+    // The shown view's monday.com filter, as a count of its rules and of
+    // those turned off here.
     let rules = current.clone().and_then(|id| {
-        let count = (view.views.rules.get(&id)?.iter())
-            .filter(|l| matches!(l, FilterLine::Rule { .. }))
-            .count();
-        (count > 0).then_some((id, count))
+        let skipped = view.skipped_rules(&id);
+        let (mut count, mut off) = (0, 0);
+        for line in view.views.rules.get(&id)? {
+            if let FilterLine::Rule { key, .. } = line {
+                count += 1;
+                off += usize::from(
+                    key.as_ref()
+                        .is_some_and(|k| skipped.is_some_and(|s| s.contains(k))),
+                );
+            }
+        }
+        (count > 0).then_some((id, count, off))
     });
     let tab = |ix: usize,
                id: Option<String>,
@@ -506,7 +515,7 @@ pub(super) fn view_tabs(
                     .gap_1()
                     .children(tabs),
             )
-            .when_some(rules, |d, (id, count)| {
+            .when_some(rules, |d, (id, count, off)| {
                 let ink = if partial { amber() } else { content(0.6) };
                 d.child(
                     div()
@@ -544,10 +553,14 @@ pub(super) fn view_tabs(
                             icon(if partial { "alert-circle" } else { "sliders" }, 12.)
                                 .text_color(ink),
                         )
-                        .child(format!(
-                            "View filter · {count} rule{}",
-                            if count == 1 { "" } else { "s" }
-                        ))
+                        .child(if off > 0 {
+                            format!("View filter · {} of {count} rules", count - off)
+                        } else {
+                            format!(
+                                "View filter · {count} rule{}",
+                                if count == 1 { "" } else { "s" }
+                            )
+                        })
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             this.open_menu_at(menus::Kind::View(id.clone()), event.position(), cx);
                         })),

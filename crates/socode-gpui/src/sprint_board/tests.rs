@@ -731,12 +731,42 @@ fn a_views_filter_shows_rule_by_rule(cx: &mut TestAppContext) {
         matches!(&rules[..], [FilterLine::Rule { text, applied: true, .. }] if text == "is not Done"),
         "{rules:?}"
     );
-    // A rule is read only: the menu stays.
+    assert_eq!(shown_cards(window, &mut visual), ["1", "2"]);
+    // A click turns the rule off here: the done card comes back, the menu
+    // stays, and the choice is saved.
     click(&mut visual, "sprint-menu-rule-0");
-    let open = window
-        .update(&mut visual, |board, _, _| board.menu.is_some())
+    assert_eq!(shown_cards(window, &mut visual), ["1", "2", "3"]);
+    let (open, prefs) = window
+        .update(&mut visual, |board, _, _| {
+            (board.menu.is_some(), board.prefs.clone())
+        })
         .unwrap();
     assert!(open);
+    assert_eq!(prefs.skipped_rules["12"].name, "Not done");
+    assert_eq!(prefs.skipped_rules["12"].rules.len(), 1);
+    // Opened again with the saved choices, the rule stays off.
+    let again = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| SprintBoardView::new(prefs.clone(), cx))
+        })
+        .unwrap()
+    });
+    let mut reopened = VisualTestContext::from_window(again.into(), cx);
+    reopened.simulate_resize(gpui::size(px(1600.), px(1000.)));
+    show(again, &mut reopened, &seeded, Some(seeded.project_dir()));
+    again
+        .update(&mut reopened, |board, _, cx| {
+            board.choose_view(Some("12".into()), cx)
+        })
+        .unwrap();
+    assert_eq!(shown_cards(again, &mut reopened), ["1", "2", "3"]);
+    // And back on.
+    click(&mut visual, "sprint-menu-rule-0");
+    assert_eq!(shown_cards(window, &mut visual), ["1", "2"]);
+    let prefs = window
+        .update(&mut visual, |board, _, _| board.prefs.clone())
+        .unwrap();
+    assert!(prefs.skipped_rules.is_empty());
     // A rule left to monday.com says so on the chip and its row.
     window
         .update(&mut visual, |board, _, cx| {

@@ -42,7 +42,7 @@ use gpui::{
 };
 use socode_core::integrations::{
     self as integrations, Account, BoardSchema, Cache, Container, Provider, StatusCell, StatusKey,
-    TrackerBinding, TrackerError,
+    TrackerBinding, TrackerError, WorkItem,
     sprint::{self, Card, Sprint, SprintTracker, SprintView},
     start::CardLinks,
     views::{BoardView, FilterLine},
@@ -51,6 +51,7 @@ use socode_core::integrations::{
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -129,47 +130,63 @@ pub(super) struct Views {
     pub keeps: HashMap<String, HashSet<String>>,
     /// Views with rules the board cannot apply.
     pub partial: HashSet<String>,
-    /// View id → its filter as people read it.
+    /// View id → its whole filter as people read it.
     pub rules: HashMap<String, Vec<FilterLine>>,
+    /// The board's items and the signed-in user, to apply the views again
+    /// when a rule is turned off.
+    items: Arc<Vec<WorkItem>>,
+    me: Option<String>,
 }
 
 impl Views {
     /// `names` names linked items the cards may not link to (the sprints).
+    /// [`Views::apply`] fills `keeps` and `partial`.
     fn of(
-        snapshot: &socode_core::integrations::BoardSnapshot,
+        schema: &BoardSchema,
+        items: Vec<WorkItem>,
         me: Option<&str>,
         names: &[(String, String)],
     ) -> Self {
-        let schema = &snapshot.schema;
         let list = schema.views.clone().unwrap_or_default();
-        let keeps = list
-            .iter()
-            .filter(|v| !v.filter.is_empty())
-            .map(|v| {
-                let ids = (snapshot.items.iter())
-                    .filter(|item| v.filter.matches(item, schema, me))
-                    .map(|item| item.id.clone())
-                    .collect();
-                (v.id.clone(), ids)
-            })
-            .collect();
-        let partial = (list.iter())
-            .filter(|v| v.filter.partial(schema))
-            .map(|v| v.id.clone())
-            .collect();
         let rules = (list.iter())
             .filter(|v| !v.filter.is_empty() || v.filter.unreadable)
-            .map(|v| {
-                let lines = v.filter.describe(schema, &snapshot.items, names);
-                (v.id.clone(), lines)
-            })
+            .map(|v| (v.id.clone(), v.filter.describe(schema, &items, names)))
             .collect();
         Self {
             list,
-            keeps,
-            partial,
             rules,
+            items: Arc::new(items),
+            me: me.map(str::to_owned),
+            ..Default::default()
         }
+    }
+
+    /// Each view's filter, less the rules turned off here, over the items.
+    fn apply(&mut self, schema: &BoardSchema, prefs: &SprintPrefs) {
+        let me = self.me.as_deref();
+        let filters: Vec<(String, integrations::views::ViewFilter)> = (self.list.iter())
+            .map(|v| {
+                let filter = match model::skipped_rules(prefs, v) {
+                    Some(skip) => v.filter.without(skip),
+                    None => v.filter.clone(),
+                };
+                (v.id.clone(), filter)
+            })
+            .collect();
+        self.keeps = (filters.iter())
+            .filter(|(_, f)| !f.is_empty())
+            .map(|(id, f)| {
+                let ids = (self.items.iter())
+                    .filter(|item| f.matches(item, schema, me))
+                    .map(|item| item.id.clone())
+                    .collect();
+                (id.clone(), ids)
+            })
+            .collect();
+        self.partial = (filters.iter())
+            .filter(|(_, f)| f.partial(schema))
+            .map(|(id, _)| id.clone())
+            .collect();
     }
 }
 
@@ -520,6 +537,7 @@ impl SprintBoardView {
         }
         if let Some(views) = loaded.views {
             self.views = views;
+            self.apply_views();
         }
         let offline = self.connected == Some(false);
         match loaded.view {
@@ -631,6 +649,52 @@ impl SprintBoardView {
         {
             self.view = None;
         }
+    }
+
+    /// The views' item sets again, after a load or a rule turned off.
+    fn apply_views(&mut self) {
+        if let Some(schema) = &self.schema {
+            self.views.apply(schema, &self.prefs);
+        }
+    }
+
+    /// The rules turned off here for view `id`.
+    pub(super) fn skipped_rules(&self, id: &str) -> Option<&BTreeSet<String>> {
+        let view = self.views.list.iter().find(|v| v.id == id)?;
+        model::skipped_rules(&self.prefs, view)
+    }
+
+    /// Turns view `id`'s rule `key` off here, or back on.
+    pub(super) fn toggle_rule(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
+        let Some(view) = self.views.list.iter().find(|v| v.id == id) else {
+            return;
+        };
+        let mut rules = self.skipped_rules(id).cloned().unwrap_or_default();
+        if !rules.remove(key) {
+            rules.insert(key.to_owned());
+        }
+        let mut prefs = self.prefs.clone();
+        // One entry per view: the one found by name moves to this id.
+        if prefs.skipped_rules.remove(id).is_none()
+            && let Some(old) = (prefs.skipped_rules.iter())
+                .find(|(_, s)| s.name == view.name)
+                .map(|(k, _)| k.clone())
+        {
+            prefs.skipped_rules.remove(&old);
+        }
+        if !rules.is_empty() {
+            prefs.skipped_rules.insert(
+                id.to_owned(),
+                model::SkippedRules {
+                    name: view.name.clone(),
+                    rules,
+                },
+            );
+        }
+        self.set_prefs(prefs, cx);
+        self.apply_views();
+        self.drop_stale_selection();
+        cx.notify();
     }
 
     /// Shows monday view `id` (`None`: All).
@@ -1519,7 +1583,7 @@ fn fetch(request: Request) -> Loaded {
             let names: Vec<(String, String)> = (view.sprints.iter())
                 .map(|s| (s.id.clone(), s.name.clone()))
                 .collect();
-            loaded.views = Some(Views::of(&snapshot, me, &names));
+            loaded.views = Some(Views::of(&snapshot.schema, snapshot.items, me, &names));
             loaded.schema = Some(snapshot.schema);
         }
         if request.backlog {

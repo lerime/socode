@@ -238,11 +238,18 @@ Dev tab (docs/native/modes.md).
   `any_of`/`not_any_of` on status label ids, people (`person-<id>`,
   `assigned_to_me`) and groups, `is_empty`/`is_not_empty` on any column,
   text, number and date comparisons, a view's group list and search term.
-  Rules it cannot translate (relative dates, dropdown ids, teams) are
-  skipped and a "Partially applied" chip says so. A tab's context menu
-  pins the view: it opens by default on that board (`SprintPrefs::
-  pinned_views`, keyed by the binding's board, matched by id, else by name
-  so one board per sprint keeps it) and wears a pin glyph.
+  Rules it cannot translate (relative dates, teams) are skipped. The
+  strip ends in a "View filter · N rules" chip (amber when a rule is
+  skipped) that opens the tab's menu, which lists the filter rule by rule
+  as people read it (`ViewFilter::describe`: "Status · is not Done",
+  "Not applied here" on skipped rules, "Any of" over an `or` group). A
+  rule's row turns it off here and back on (`SprintPrefs::skipped_rules`,
+  by view id, else by name, and by `Rule::key`, so editing other rules on
+  monday.com keeps the choice); the chip then reads "2 of 3 rules". The
+  tab's menu also pins the view: it opens by default on that board, comes
+  first in the strip (`SprintPrefs::pinned_views`, keyed by the binding's
+  board, matched by id, else by name so one board per sprint keeps it)
+  and wears a pin glyph.
 - **Toolbar.** Search over titles and IDs (⌘F), Only mine, the assignee
   facepile (a face filters to their cards; "+n" lists the rest), a filter
   menu (priority, type), swimlanes (none, assignee, priority) and the

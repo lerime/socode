@@ -65,9 +65,10 @@ pub(super) struct Item {
     pub avatar: Option<String>,
     pub badge: Option<(String, Hsla)>,
     pub checked: bool,
-    /// Read only: the detail sits under the label and the row does not
-    /// look clickable.
-    pub info: bool,
+    /// The detail sits under the label.
+    pub stacked: bool,
+    /// Read only: the row does not look clickable.
+    pub inert: bool,
 }
 
 impl Item {
@@ -204,7 +205,9 @@ impl SprintBoardView {
         let pinned = self.pinned_view().as_deref() == Some(id);
         let mut entries = vec![Entry::Header(view.name.clone())];
         // The view's monday.com filter, rule by rule.
+        // A rule's check says it applies here; a click turns it off or on.
         let rules = self.views.rules.get(id).map_or(&[][..], Vec::as_slice);
+        let skipped = self.skipped_rules(id);
         for (ix, line) in rules.iter().enumerate() {
             entries.push(match line {
                 FilterLine::Heading(Join::And) => Entry::Header("All of".into()),
@@ -213,12 +216,25 @@ impl SprintBoardView {
                     column,
                     text,
                     applied,
-                } => Entry::Item(Item {
-                    detail: Some(text.clone()),
-                    badge: (!applied).then(|| ("Not applied here".into(), super::header::amber())),
-                    info: true,
-                    ..Item::new(format!("rule-{ix}"), column.clone())
-                }),
+                    key,
+                } => {
+                    let off = key
+                        .as_ref()
+                        .is_some_and(|k| skipped.is_some_and(|s| s.contains(k)));
+                    Entry::Item(Item {
+                        detail: Some(if off {
+                            format!("{text} · off here")
+                        } else {
+                            text.clone()
+                        }),
+                        badge: (!applied && !off)
+                            .then(|| ("Not applied here".into(), super::header::amber())),
+                        checked: key.is_some() && !off,
+                        stacked: true,
+                        inert: key.is_none(),
+                        ..Item::new(format!("rule-{ix}"), column.clone())
+                    })
+                }
             });
         }
         if !rules.is_empty() {
@@ -373,8 +389,17 @@ impl SprintBoardView {
     }
 
     fn pick(&mut self, kind: Kind, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        // A view's filter rules are read only.
-        if matches!(kind, Kind::View(_)) && id.starts_with("rule-") {
+        // A view's rule turns off or on; the menu stays.
+        if let (Kind::View(view), Some(ix)) = (&kind, id.strip_prefix("rule-")) {
+            let key = (self.views.rules.get(view))
+                .and_then(|lines| lines.get(ix.parse::<usize>().ok()?))
+                .and_then(|line| match line {
+                    FilterLine::Rule { key, .. } => key.clone(),
+                    FilterLine::Heading(_) => None,
+                });
+            if let Some(key) = key {
+                self.toggle_rule(&view.clone(), &key, cx);
+            }
             return;
         }
         let keep_open = matches!(kind, Kind::Filter | Kind::People | Kind::HiddenLanes);
@@ -568,7 +593,7 @@ fn row(ix: usize, item: Item, on_pick: OnPick) -> AnyElement {
     let selector = format!("sprint-menu-{}", item.id);
     let id = item.id.clone();
     // A detail sits under the label beside a badge, else at the row's end.
-    let below = item.badge.is_some() || item.info;
+    let below = item.badge.is_some() || item.stacked;
     let trailing = item.detail.clone().filter(|_| !below);
     div()
         .id(("sprint-menu-row", ix))
@@ -583,7 +608,7 @@ fn row(ix: usize, item: Item, on_pick: OnPick) -> AnyElement {
         .items_center()
         .gap_2()
         .text_size(px(13.))
-        .when(!item.info, |d| {
+        .when(!item.inert, |d| {
             d.cursor_pointer().hover(|s| s.bg(content(0.07)))
         })
         .when(item.checked, |d| d.bg(content(0.05)))
