@@ -673,6 +673,14 @@ fn monday_views_filter_the_board_and_a_pinned_view_opens_by_default(cx: &mut Tes
     assert_eq!(prefs.pinned_views["201"].id, "12");
     visual.refresh().unwrap();
     assert!(visual.debug_bounds("sprint-view-pinned").is_some());
+    let left = |visual: &mut VisualTestContext, selector: &'static str| {
+        visual.debug_bounds(selector).unwrap().origin.x
+    };
+    assert!(
+        left(&mut visual, "sprint-view-12") < left(&mut visual, "sprint-view-all"),
+        "the pinned view leads"
+    );
+    assert!(left(&mut visual, "sprint-view-all") < left(&mut visual, "sprint-view-11"));
     // Opened again with the saved choices, the board shows the pinned view.
     let window = cx.update(|cx| {
         cx.open_window(Default::default(), |_, cx| {

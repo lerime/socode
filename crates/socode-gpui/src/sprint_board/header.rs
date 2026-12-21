@@ -381,7 +381,8 @@ fn summary(view: &SprintBoardView) -> AnyElement {
 }
 
 /// The board's monday views as tabs, as monday's own view bar: "All", then
-/// each view; the pinned one carries a pin and opens by default. A view
+/// each view; the pinned one comes first, carries a pin and opens by
+/// default. A view
 /// with rules the board cannot apply says so at the end.
 pub(super) fn view_tabs(
     view: &mut SprintBoardView,
@@ -476,14 +477,13 @@ pub(super) fn view_tabs(
             ViewKind::Other => "chart-square",
         };
         let pin = pinned.as_deref() == Some(v.id.as_str());
-        tabs.push(tab(
-            ix + 1,
-            Some(v.id.clone()),
-            v.name.clone(),
-            glyph,
-            pin,
-            cx,
-        ));
+        let tab = tab(ix + 1, Some(v.id.clone()), v.name.clone(), glyph, pin, cx);
+        // The pinned view leads, before All.
+        if pin {
+            tabs.insert(0, tab);
+        } else {
+            tabs.push(tab);
+        }
     }
     Some(
         div()
