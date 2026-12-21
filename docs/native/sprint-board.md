@@ -255,7 +255,8 @@ Dev tab (docs/native/modes.md).
   menu (priority, type), swimlanes (none, assignee, priority) and the
   backlog panel.
 - **Lanes** follow the status labels (`SprintBoard.lanes`) with their
-  colour, count and points; each folds to a strip. The default order is
+  colour, count and points; each folds to a strip that reads its title
+  and count top to bottom (an SVG, since GPUI lays text out across only). The default order is
   monday's label order (the typed settings' `index`, or
   `labels_positions_v2` in `settings_str`); when monday did not state one,
   a usual workflow (not started and backlog, to do, other, in progress,

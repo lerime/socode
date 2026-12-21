@@ -551,13 +551,13 @@ fn folded_lane(
         .hover(|s| s.bg(content(0.06)))
         .child(div().size(px(8.)).rounded_full().bg(color))
         .child(
-            div()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(content(0.6))
-                .child(shown.to_string()),
+            gpui::svg()
+                .data(vertical_label(&title, shown).as_bytes())
+                .w(px(VERTICAL_LABEL.0))
+                .h(px(VERTICAL_LABEL.1))
+                .flex_shrink_0()
+                .text_color(content(0.6)),
         )
-        .child(icon("unfold-vertical", 12.).text_color(content(0.45)))
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_lane(title.clone(), cx)))
         // A card dropped here goes to the lane's end.
         .on_drag_move::<card::DraggedCard>(cx.listener(
@@ -572,6 +572,37 @@ fn folded_lane(
             cx.listener(|this, dragged: &card::DraggedCard, _, cx| this.drop_card(dragged, cx)),
         );
     lane_drop_target(strip, at, cx).into_any_element()
+}
+
+/// The folded strip's label box: GPUI lays text out across only, so the
+/// lane's title and count are an SVG whose text reads top to bottom.
+const VERTICAL_LABEL: (f32, f32) = (14., 260.);
+
+/// "IN TEST  0" turned a quarter clockwise, in [`VERTICAL_LABEL`]; a long
+/// title is cut short with an ellipsis. No SF family: usvg finds macOS's
+/// ".SF NS" and draws nothing with it.
+pub(super) fn vertical_label(title: &str, count: usize) -> String {
+    const MAX: usize = 26;
+    let title = title.to_uppercase();
+    let title = if title.chars().count() > MAX {
+        format!(
+            "{}…",
+            title.chars().take(MAX - 1).collect::<String>().trim_end()
+        )
+    } else {
+        title
+    };
+    let text = format!("{title}\u{a0}\u{a0}{count}")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let (w, h) = VERTICAL_LABEL;
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" \
+         viewBox=\"0 0 {w} {h}\"><text transform=\"translate(3 0) rotate(90)\" \
+         font-family=\"'Helvetica Neue', Helvetica, Arial, sans-serif\" font-size=\"11.5\" font-weight=\"600\" letter-spacing=\"0.9\" \
+         fill=\"black\">{text}</text></svg>"
+    )
 }
 
 /// The strip after the lanes when some are hidden; it lists them.

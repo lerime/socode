@@ -1232,3 +1232,27 @@ fn empty_lanes_fold_open_by_hand_and_take_a_dragged_card(cx: &mut TestAppContext
         .unwrap();
     assert!(folded(&mut visual), "on again, hand-opened lanes fold too");
 }
+
+#[test]
+fn a_folded_lane_reads_its_title_and_count_down_the_strip() {
+    let label = super::lanes::vertical_label("In test", 0);
+    assert!(label.contains("rotate(90)"));
+    assert!(label.contains(">IN TEST\u{a0}\u{a0}0</text>"));
+    // Markup in a title stays text; a long one is cut short.
+    assert!(super::lanes::vertical_label("R&D <beta>", 2).contains(">R&amp;D &lt;BETA&gt;"));
+    let long = super::lanes::vertical_label(&"waiting ".repeat(6), 1);
+    assert!(long.contains(">WAITING WAITING WAITING W…\u{a0}\u{a0}1<"));
+}
+
+#[test]
+fn a_folded_lanes_label_draws_ink() {
+    // usvg picks macOS's own ".SF NS" when asked for it and draws nothing.
+    let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(()));
+    let svg = super::lanes::vertical_label("In test", 0);
+    let image =
+        (renderer.render_parsed(&renderer.parse_svg(svg.as_bytes()).unwrap(), 2.0)).unwrap();
+    let ink = (image.as_bytes(0).unwrap().chunks(4))
+        .filter(|p| p[3] > 0)
+        .count();
+    assert!(ink > 500, "the label draws {ink} pixels");
+}
