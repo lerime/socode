@@ -7,6 +7,9 @@
 //! Claude Code resumes a session only in the folder it ran in, so the chat
 //! starts in the checkout of the project that has the session's file, and
 //! a session of some other folder is refused with that folder's name.
+//!
+//! The conversations window lists the project's sessions to pick one from
+//! (its Claude Code shelf, `archive.rs`) and resumes it the same way.
 use super::*;
 use crate::worktree_switcher::WorktreeFocus;
 use socode_core::store::{ClaudeSessionPlace, place_claude_session};
@@ -41,6 +44,20 @@ fn locate(
         }
         ClaudeSessionPlace::Elsewhere(_) => {}
     }
+    let mut checkouts = checkouts(project);
+    let folders: Vec<&str> = (checkouts.iter())
+        .map(|checkout| checkout.as_ref().map_or(project, |focus| &focus.path))
+        .collect();
+    match place_claude_session(&files, &folders) {
+        ClaudeSessionPlace::Folder(ix, file) => Located::Checkout(checkouts.swap_remove(ix), file),
+        ClaudeSessionPlace::Elsewhere(folder) => Located::Elsewhere(folder),
+        ClaudeSessionPlace::Missing | ClaudeSessionPlace::Unsure => Located::Here(asked, None),
+    }
+}
+
+/// The checkouts of `project`, the main one (`None`) first. It runs Git: off
+/// the UI thread.
+pub(super) fn checkouts(project: &str) -> Vec<Option<WorktreeFocus>> {
     let mut checkouts = vec![None];
     let worktrees = socode_core::git::worktrees(std::path::Path::new(project));
     checkouts.extend(
@@ -53,14 +70,7 @@ fn locate(
                 })
             }),
     );
-    let folders: Vec<&str> = (checkouts.iter())
-        .map(|checkout| checkout.as_ref().map_or(project, |focus| &focus.path))
-        .collect();
-    match place_claude_session(&files, &folders) {
-        ClaudeSessionPlace::Folder(ix, file) => Located::Checkout(checkouts.swap_remove(ix), file),
-        ClaudeSessionPlace::Elsewhere(folder) => Located::Elsewhere(folder),
-        ClaudeSessionPlace::Missing | ClaudeSessionPlace::Unsure => Located::Here(asked, None),
-    }
+    checkouts
 }
 
 /// The dialog asking for the session id.
@@ -70,6 +80,8 @@ pub(super) struct ResumeDialog {
     project: Option<String>,
     pub(super) input: Entity<input::Input>,
     pub(super) error: Option<SharedString>,
+    /// The id the dialog asked for and waits to hear about.
+    asked: Option<String>,
     _events: Vec<Subscription>,
 }
 
@@ -120,16 +132,26 @@ impl Shell {
             project,
             input,
             error: None,
+            asked: None,
             _events: events,
         });
         cx.notify();
     }
 
-    /// Closes the dialog, and gives up the session it is still looking for.
-    pub(super) fn close_resume_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((id, _search)) = self.resume_lookup.take() {
+    /// Gives up the session the dialog asked for and is still looking for;
+    /// one asked for elsewhere (the conversations window) is looked for on.
+    fn forget_asked(&mut self) {
+        let asked = self.resume_dialog.as_mut().and_then(|d| d.asked.take());
+        if let Some(id) = asked
+            && self.resume_lookups.remove(&id).is_some()
+        {
             self.resuming.remove(&id);
         }
+    }
+
+    /// Closes the dialog, and gives up the session it is still looking for.
+    pub(super) fn close_resume_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.forget_asked();
         if self.resume_dialog.take().is_some() {
             self.focus_active(window, cx);
             cx.notify();
@@ -198,16 +220,13 @@ impl Shell {
                 let located = located.await;
                 let _ = this.update_in(cx, |this, window, cx| {
                     // Found: closing the dialog now gives nothing up.
-                    let search = this.resume_lookup.take();
+                    let search = this.resume_lookups.remove(&id);
                     this.resume_located(id, &project, here, located, window, cx);
                     drop(search);
                 });
             }
         });
-        // One search at a time: a newer request replaces an older one.
-        if let Some((replaced, _search)) = self.resume_lookup.replace((id, search)) {
-            self.resuming.remove(&replaced);
-        }
+        self.resume_lookups.insert(id, search);
         Ok(())
     }
 
@@ -250,7 +269,8 @@ impl Shell {
                      Claude Code resumes a session only in its own folder; \
                      open that folder as a project and resume it there."
                 );
-                match &mut self.resume_dialog {
+                // In the dialog that asked for it, else as any other error.
+                match (self.resume_dialog.as_mut()).filter(|d| d.asked.as_ref() == Some(&id)) {
                     Some(dialog) => dialog.error = Some(error.into()),
                     None => self.error = Some(error),
                 }
@@ -258,7 +278,9 @@ impl Shell {
                 return;
             }
         };
-        self.close_resume_dialog(window, cx);
+        if (self.resume_dialog.as_ref()).is_some_and(|d| d.asked.as_ref() == Some(&id)) {
+            self.close_resume_dialog(window, cx);
+        }
         // Always Claude Code: the id means nothing to another provider.
         self.create_session_resuming(
             self.explicit_choice(Kind::Claude),
@@ -276,7 +298,10 @@ impl Shell {
             return;
         };
         let project = dialog.project.clone();
-        let result = parse_session_id(&dialog.input.read(cx).content)
+        let id = parse_session_id(&dialog.input.read(cx).content);
+        // One search at a time for the dialog: a newer request replaces it.
+        self.forget_asked();
+        let result = id
             .ok_or("Enter a session ID such as 123e4567-e89b-42d3-a456-426614174000.")
             .and_then(|id| {
                 self.resume_claude_session(id.clone(), project.as_deref(), window, cx)?;
@@ -285,7 +310,11 @@ impl Shell {
         match result {
             // Being looked for: the dialog stays for what `resume_located`
             // has to say.
-            Ok(id) if self.resuming.contains(&id) => {}
+            Ok(id) if self.resuming.contains(&id) => {
+                if let Some(dialog) = &mut self.resume_dialog {
+                    dialog.asked = Some(id);
+                }
+            }
             Ok(_) => self.close_resume_dialog(window, cx),
             Err(error) => {
                 if let Some(dialog) = &mut self.resume_dialog {
@@ -364,7 +393,9 @@ impl Shell {
                                                 .child(
                                                     "A Claude Code session of this project and Claude \
                                                      account. The chat shows its earlier turns and \
-                                                     continues it in the checkout it ran in.",
+                                                     continues it in the checkout it ran in. To pick \
+                                                     one from a list, open the project's All \
+                                                     conversations… and choose Claude Code.",
                                                 ),
                                         }),
                                 )
@@ -388,7 +419,9 @@ impl Shell {
                                                     "resume-confirm",
                                                     "Resume",
                                                 ),
-                                                self.resume_lookup.is_some(),
+                                                (dialog.asked.as_ref()).is_some_and(|id| {
+                                                    self.resume_lookups.contains_key(id)
+                                                }),
                                             )
                                             .debug_selector(|| "resume-confirm".into())
                                             .on_click(
@@ -639,6 +672,117 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_conversations_window_lists_claude_code_sessions_and_resumes_one(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::archive_view::{Scope, Shelf};
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        let here = project(window, cx);
+        let older = keep(&home, &here, ID, "Rename the helper");
+        let day = std::time::Duration::from_secs(86_400);
+        (std::fs::File::options().write(true).open(older).unwrap())
+            .set_modified(std::time::SystemTime::now() - day)
+            .unwrap();
+        // Named by the user since, and so written last.
+        let named = keep(
+            &home,
+            &here,
+            "00000000-0000-4000-8000-000000000001",
+            "Hello",
+        );
+        let name = serde_json::json!({"type": "custom-title", "customTitle": "Billing export"});
+        let lines = std::fs::read_to_string(&named).unwrap();
+        std::fs::write(&named, format!("{lines}\n{name}\n")).unwrap();
+        keep(
+            &home,
+            "/work/elsewhere",
+            "00000000-0000-4000-8000-000000000002",
+            "Hello",
+        );
+        let view = window
+            .update(cx, |shell, w, cx| {
+                shell.open_conversations(None, None, Shelf::Active, w, cx);
+                let view = shell.archive_view().unwrap();
+                view.update(cx, |view, cx| view.set_shelf(Shelf::ClaudeCode, cx));
+                view
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.titles(), ["Billing export", "Helper rename"]);
+            (view.search).update(cx, |field, cx| field.set_text("helper".into(), cx));
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.titles(), ["Helper rename"]);
+            view.open(0, cx);
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                assert!(shell.archive_view().is_none(), "resuming closes the window");
+                let new = shell.workspace.active.unwrap();
+                let summary = &shell.sessions[&new].read(cx).summary;
+                assert_eq!(summary.provider_id.as_deref(), Some(ID));
+                assert_eq!(summary.title, "Helper rename");
+                assert_eq!(rows(shell, new).len(), 2);
+                // The app continues it now: it is no longer one to resume.
+                shell.open_conversations(None, Some(Scope::Project), Shelf::ClaudeCode, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let view = shell.archive_view().unwrap();
+                assert_eq!(view.read(cx).titles(), ["Billing export"]);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[gpui::test]
+    fn a_session_picked_from_the_list_is_looked_for_whatever_the_dialog_does(
+        cx: &mut TestAppContext,
+    ) {
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        let here = project(window, cx);
+        keep(&home, &here, ID, "Rename the helper");
+        let other = "00000000-0000-4000-8000-000000000001";
+        keep(&home, &here, other, "Hello");
+        let before = window
+            .update(cx, |shell, w, cx| {
+                let before = shell.session_summaries.len();
+                // As the rows of the conversations window ask, one after another.
+                shell
+                    .resume_claude_session(ID.into(), Some(&here), w, cx)
+                    .unwrap();
+                shell
+                    .resume_claude_session(other.into(), Some(&here), w, cx)
+                    .unwrap();
+                let visible = shell.workspace.active.unwrap();
+                shell.run_menu(MenuTarget::GroupAdd(visible), "resume-session", None, w, cx);
+                shell.close_resume_dialog(w, cx);
+                assert_eq!(shell.resume_lookups.len(), 2);
+                // On their way: no longer sessions to pick.
+                let shelf = crate::archive_view::Shelf::ClaudeCode;
+                shell.open_conversations(None, None, shelf, w, cx);
+                before
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.archive_view().unwrap().read(cx).titles().is_empty());
+                assert_eq!(shell.session_summaries.len(), before + 2);
+                assert!(shell.resume_lookups.is_empty() && shell.resuming.is_empty());
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[gpui::test]
     fn a_resumed_chat_starts_empty_without_the_session_s_file(cx: &mut TestAppContext) {
         let window = setup(cx);
         let home = claude_home(window, cx);
@@ -720,7 +864,7 @@ mod tests {
                 };
                 let located = Located::Checkout(Some(focus), file);
                 shell.resume_located(ID.into(), &here, false, located, w, cx);
-                assert!(shell.resume_lookup.is_none());
+                assert!(shell.resume_lookups.is_empty());
             })
             .unwrap();
         cx.run_until_parked();
@@ -797,9 +941,9 @@ mod tests {
                 shell.confirm_resume(w, cx);
                 // Still looking: the dialog waits for the answer.
                 assert!(shell.resume_dialog.is_some());
-                assert!(shell.resume_lookup.is_some() && shell.resuming.contains(ID));
+                assert!(shell.resume_lookups.contains_key(ID) && shell.resuming.contains(ID));
                 shell.close_resume_dialog(w, cx);
-                assert!(shell.resume_lookup.is_none() && shell.resuming.is_empty());
+                assert!(shell.resume_lookups.is_empty() && shell.resuming.is_empty());
             })
             .unwrap();
         cx.run_until_parked();
@@ -816,7 +960,7 @@ mod tests {
         resume(window, ID, cx);
         window
             .update(cx, |shell, _, _| {
-                assert!(shell.resume_lookup.is_none());
+                assert!(shell.resume_lookups.is_empty());
                 assert_eq!(shell.session_summaries.len(), before + 1);
             })
             .unwrap();

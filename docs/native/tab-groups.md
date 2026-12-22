@@ -94,6 +94,22 @@ session marks with their working animation, `tab_label`).
   one, so no other conversation takes its pane
   (`shell/resume_session.rs`). The project row's `+` in the rail has the
   same row, for a chat in that project's main checkout.
+  A session is also picked from a list: a project's All conversations…
+  window (`archive_view.rs`: searchable, a project's or every project's
+  conversations on the shelves Active and Archived) has a third shelf for
+  one project, Claude Code. It lists the sessions the Claude Code of the
+  project's account keeps for the project's checkouts that no session of
+  the app continues yet, last written first, by the name Claude Code gave
+  each (else the first line of its first prompt, else the start of its id)
+  with the day it was last written; opening a row resumes that session as
+  above. The list is read when the shelf is first shown, off the UI thread,
+  and given up when the window closes: file names and times first, then the
+  first and last 64 KiB of each of the 200 most recent files
+  (`store/claude_session/list.rs`). Files without a conversation of their
+  own (empty, or a subagent's only) are left out, and so is a session whose
+  lines say it ran in another folder that Claude Code keeps under the same
+  name (`my_app` and `my-app`); resuming by id refuses that one too. A
+  session picked here is looked for whatever the dialog does meanwhile.
   Empty strip space drags the window; a double click there starts a session
   in this group.
 - The terminal key (⌘J) opens a terminal tab too. With Settings → Terminal →
