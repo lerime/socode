@@ -80,10 +80,17 @@ session marks with their working animation, `tab_label`).
   Equalize Sizes, Close Group). Resume Session by ID… asks for a Claude Code
   session id (a UUID, from a terminal or another editor, of this folder and
   Claude account) and starts a Claude Code chat whose first message runs
-  `claude --resume <id>`; the earlier messages are not loaded into the
-  transcript. An id a session in the app already continues opens that
-  session. Until its first message the chat is in no list, but it never
-  counts as a blank chat, so no other conversation takes its pane
+  `claude --resume <id>`. The transcript starts with the session's earlier
+  messages, answers and tool calls, read from the file the account's Claude
+  Code keeps it in (`projects/<folder>/<id>.jsonl`; subagents' turns and
+  Claude Code's own notes are left out, `store/claude_session.rs`), under
+  the name Claude Code gave the session; without a file it starts empty
+  and is in no list until its first message. Claude Code resumes a session
+  only in the folder it ran in: a session of another checkout of the
+  project starts its chat in that checkout, and one of any other folder
+  starts none, the dialog naming the folder. An id a session in the app
+  already continues opens that session. The chat never counts as a blank
+  one, so no other conversation takes its pane
   (`shell/resume_session.rs`). The project row's `+` in the rail has the
   same row, for a chat in that project's main checkout.
   Empty strip space drags the window; a double click there starts a session

@@ -1,8 +1,64 @@
 //! "Resume Session by ID…" of a tab group's `+`: a new Claude Code chat bound
 //! to a session that began outside the app (a terminal, another editor), so
-//! its first turn runs `claude --resume <id>`. The transcript starts empty;
-//! the earlier turns stay with Claude Code.
+//! its first turn runs `claude --resume <id>`. The transcript starts with the
+//! earlier turns, read from the file Claude Code keeps the session in
+//! (`socode_core::store::read_claude_session`), and empty without that file.
+//!
+//! Claude Code resumes a session only in the folder it ran in, so the chat
+//! starts in the checkout of the project that has the session's file, and
+//! a session of some other folder is refused with that folder's name.
 use super::*;
+use crate::worktree_switcher::WorktreeFocus;
+use socode_core::store::{ClaudeSessionPlace, place_claude_session};
+
+/// Where a session to resume was found.
+pub(super) enum Located {
+    /// In the checkout the chat was asked for, with its file; or nowhere,
+    /// and Claude Code says whether the session exists.
+    Here(Option<std::path::PathBuf>),
+    /// In another checkout of the project: `None` is the main one.
+    Checkout(Option<WorktreeFocus>, std::path::PathBuf),
+    /// Only under a folder that is no checkout of the project.
+    Elsewhere(String),
+}
+
+/// Looks for the session `id` of `account`'s Claude Code: under `asked`, the
+/// checkout the chat would start in, then under the other checkouts of
+/// `project`. It lists folders and runs Git: off the UI thread.
+fn locate(
+    account: &socode_core::accounts::Profile,
+    id: &str,
+    project: &str,
+    asked: Option<WorktreeFocus>,
+) -> Located {
+    let files = account.claude_session_files(id);
+    let here = asked.as_ref().map_or(project, |focus| &focus.path);
+    match place_claude_session(&files, &[here]) {
+        ClaudeSessionPlace::Missing => return Located::Here(None),
+        ClaudeSessionPlace::Folder(_, file) => return Located::Here(Some(file)),
+        ClaudeSessionPlace::Elsewhere(_) => {}
+    }
+    let mut checkouts = vec![None];
+    let worktrees = socode_core::git::worktrees(std::path::Path::new(project));
+    checkouts.extend(
+        (worktrees.unwrap_or_default().into_iter())
+            .filter(|worktree| !worktree.main && !worktree.missing)
+            .map(|worktree| {
+                Some(WorktreeFocus {
+                    path: worktree.path,
+                    branch: worktree.branch,
+                })
+            }),
+    );
+    let folders: Vec<&str> = (checkouts.iter())
+        .map(|checkout| checkout.as_ref().map_or(project, |focus| &focus.path))
+        .collect();
+    match place_claude_session(&files, &folders) {
+        ClaudeSessionPlace::Missing => Located::Here(None),
+        ClaudeSessionPlace::Folder(ix, file) => Located::Checkout(checkouts.swap_remove(ix), file),
+        ClaudeSessionPlace::Elsewhere(folder) => Located::Elsewhere(folder),
+    }
+}
 
 /// The dialog asking for the session id.
 pub(super) struct ResumeDialog {
@@ -76,7 +132,9 @@ impl Shell {
     /// Starts a Claude Code chat whose first turn resumes the provider's
     /// session `id`: in `project`'s main checkout, as the project row's New
     /// Session, or with `None` where the current project's New Session
-    /// starts one. A session of the app that
+    /// starts one; in another checkout of the project when that one has the
+    /// session (`resume_located`, once the session's file is found). A
+    /// session of the app that
     /// already continues the id is opened instead: two chats on one Claude
     /// Code session would write the same transcript and share its warm
     /// process and plugin hook link. Apart from the dialog, so that any list
@@ -117,17 +175,75 @@ impl Shell {
             self.worktree_focus.remove(path);
         }
         self.resuming.insert(id.clone());
-        // Always Claude Code: the id means nothing to another provider.
         let here = project.is_none() && self.empty_workspace_showing(cx);
+        let project = self.workspace.project.clone();
+        let asked = (self.worktree_focus.get(&project).cloned()).filter(|_| here);
+        let account = crate::accounts::get(cx)
+            .map(|center| center.read(cx).selected(Kind::Claude, &project))
+            .unwrap_or_default();
+        let located = cx.background_executor().spawn({
+            let (id, project) = (id.clone(), project.clone());
+            async move { locate(&account, &id, &project, asked) }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let located = located.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.resume_located(id, &project, here, located, window, cx)
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    /// Starts the chat for the session `id`, asked for in `project`, where
+    /// its file was found; a session of another folder starts nothing and
+    /// the dialog says where it belongs. `here` is `create_session_target`'s
+    /// `in_selected_checkout` for a session found where it was asked for.
+    pub(super) fn resume_located(
+        &mut self,
+        id: String,
+        project: &str,
+        here: bool,
+        located: Located,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Another project was opened meanwhile: the chat would start there.
+        if self.workspace.project != project {
+            self.resuming.remove(&id);
+            return;
+        }
+        let (here, file) = match located {
+            Located::Here(file) => (here, file),
+            Located::Checkout(focus, file) => {
+                self.set_worktree_focus(project, focus);
+                (true, Some(file))
+            }
+            Located::Elsewhere(folder) => {
+                self.resuming.remove(&id);
+                let error = format!(
+                    "This session belongs to another folder: {folder}. \
+                     Claude Code resumes a session only in its own folder; \
+                     open that folder as a project and resume it there."
+                );
+                match &mut self.resume_dialog {
+                    Some(dialog) => dialog.error = Some(error.into()),
+                    None => self.error = Some(error),
+                }
+                cx.notify();
+                return;
+            }
+        };
+        self.close_resume_dialog(window, cx);
+        // Always Claude Code: the id means nothing to another provider.
         self.create_session_resuming(
             self.explicit_choice(Kind::Claude),
             false,
             None,
             here,
-            Some(id),
+            Some(session_loading::Resume { id, file }),
             cx,
         );
-        Ok(())
     }
 
     /// Starts the chat, or says why the id cannot be used and starts nothing.
@@ -138,9 +254,15 @@ impl Shell {
         let project = dialog.project.clone();
         let result = parse_session_id(&dialog.input.read(cx).content)
             .ok_or("Enter a session ID such as 123e4567-e89b-42d3-a456-426614174000.")
-            .and_then(|id| self.resume_claude_session(id, project.as_deref(), window, cx));
+            .and_then(|id| {
+                self.resume_claude_session(id.clone(), project.as_deref(), window, cx)?;
+                Ok(id)
+            });
         match result {
-            Ok(()) => self.close_resume_dialog(window, cx),
+            // Being looked for: the dialog stays for what `resume_located`
+            // has to say.
+            Ok(id) if self.resuming.contains(&id) => {}
+            Ok(_) => self.close_resume_dialog(window, cx),
             Err(error) => {
                 if let Some(dialog) = &mut self.resume_dialog {
                     dialog.error = Some(error.into());
@@ -375,6 +497,220 @@ mod tests {
                 assert_eq!(shell.workspace.active, Some(new));
             })
             .unwrap();
+    }
+
+    /// An account of the app's own for Claude in the current project, so
+    /// that its Claude Code home is a folder of the test. Returns the home.
+    fn claude_home(window: WindowHandle<Shell>, cx: &mut TestAppContext) -> std::path::PathBuf {
+        window
+            .update(cx, |shell, _, cx| {
+                let project = shell.workspace.project.clone();
+                crate::accounts::get(cx).unwrap().update(cx, |center, _| {
+                    let account = center.book.add(Kind::Claude, "Work").unwrap();
+                    (center.book)
+                        .select(Kind::Claude, &project, &account.id)
+                        .unwrap();
+                    let profile = center.selected(Kind::Claude, &project);
+                    profile.home(Kind::Claude).unwrap()
+                })
+            })
+            .unwrap()
+    }
+
+    /// Keeps the session `id` in `home` as Claude Code run in `cwd` would,
+    /// with one question and its answer. Returns the file.
+    fn keep(home: &std::path::Path, cwd: &str, id: &str, question: &str) -> std::path::PathBuf {
+        let name: String = (cwd.chars())
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let folder = home.join("projects").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let line = |kind: &str, content: serde_json::Value| {
+            serde_json::json!({"type": kind, "isSidechain": false, "cwd": cwd,
+                "timestamp": "2025-03-04T10:00:00.000Z",
+                "message": {"role": kind, "content": content}})
+            .to_string()
+        };
+        let lines = [
+            serde_json::json!({"type": "ai-title", "aiTitle": "Helper rename"}).to_string(),
+            line("user", question.into()),
+            line(
+                "assistant",
+                serde_json::json!([{"type": "text", "text": "Renamed it."}]),
+            ),
+        ];
+        let file = folder.join(format!("{id}.jsonl"));
+        std::fs::write(&file, lines.join("\n")).unwrap();
+        file
+    }
+
+    fn project(window: WindowHandle<Shell>, cx: &mut TestAppContext) -> String {
+        window
+            .update(cx, |shell, _, _| shell.workspace.project.clone())
+            .unwrap()
+    }
+
+    fn rows(shell: &Shell, session: i64) -> Vec<(String, String)> {
+        let saved = locked(&shell.store).unwrap().load(session).unwrap();
+        (saved.rows.into_iter())
+            .map(|row| (row.role, row.text))
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_resumed_chat_shows_the_turns_claude_code_kept(cx: &mut TestAppContext) {
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        let here = project(window, cx);
+        // The same id under another folder, which sorts first, is not it.
+        keep(&home, "/a/first/folder", ID, "Asked somewhere else");
+        keep(&home, &here, ID, "Rename the helper");
+        let before = window
+            .update(cx, |shell, _, _| shell.session_summaries.len())
+            .unwrap();
+        resume(window, ID, cx);
+        let shown = [
+            ("user".to_owned(), "Rename the helper".to_owned()),
+            ("assistant".to_owned(), "Renamed it.".to_owned()),
+        ];
+        let new = window
+            .update(cx, |shell, _, cx| {
+                let new = shell.workspace.active.unwrap();
+                let summary = &shell.sessions[&new].read(cx).summary;
+                assert_eq!(summary.provider_id.as_deref(), Some(ID));
+                // It has messages, so the lists of sessions show it.
+                assert!(summary.has_messages);
+                assert_eq!(summary.title, "Helper rename");
+                assert!(!shell.blank_chat(new, cx));
+                assert_eq!(rows(shell, new), shown);
+                let saved = locked(&shell.store).unwrap().sessions().unwrap();
+                let saved = saved.iter().find(|s| s.id == new).unwrap();
+                assert!(saved.has_messages);
+                assert_eq!(saved.title, "Helper rename");
+                new
+            })
+            .unwrap();
+
+        // The same id again opens that chat and reads nothing a second time.
+        window
+            .update(cx, |shell, w, cx| {
+                let other = *(shell.session_summaries.keys())
+                    .find(|id| **id != new)
+                    .unwrap();
+                shell.open(other, w, cx);
+                assert_eq!(shell.workspace.active, Some(other));
+            })
+            .unwrap();
+        resume(window, ID, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.session_summaries.len(), before + 1);
+                assert_eq!(shell.workspace.active, Some(new));
+                assert_eq!(rows(shell, new), shown);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[gpui::test]
+    fn a_resumed_chat_starts_empty_without_the_session_s_file(cx: &mut TestAppContext) {
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        // Another session's file, and a folder without any.
+        let here = project(window, cx);
+        keep(
+            &home,
+            &here,
+            "00000000-0000-4000-8000-000000000001",
+            "Hello",
+        );
+        std::fs::create_dir_all(home.join("projects").join("-work-empty")).unwrap();
+        resume(window, ID, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                let new = shell.workspace.active.unwrap();
+                let summary = &shell.sessions[&new].read(cx).summary;
+                assert_eq!(summary.provider_id.as_deref(), Some(ID));
+                assert!(!summary.has_messages);
+                assert_eq!(summary.title, "Resumed 123e4567");
+                assert!(rows(shell, new).is_empty());
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[gpui::test]
+    fn a_session_of_another_folder_starts_no_chat_and_names_the_folder(cx: &mut TestAppContext) {
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        keep(&home, "/work/some other-folder", ID, "Rename the helper");
+        let before = window
+            .update(cx, |shell, _, _| shell.session_summaries.len())
+            .unwrap();
+        resume(window, ID, cx);
+        window
+            .update(cx, |shell, w, cx| {
+                let dialog = shell.resume_dialog.as_ref().expect("the dialog stays");
+                let error = dialog.error.as_ref().expect("it says why");
+                assert!(error.contains("/work/some other-folder"), "{error}");
+                assert_eq!(shell.session_summaries.len(), before);
+                assert!(shell.resuming.is_empty(), "the id can be asked for again");
+                assert!(
+                    (locked(&shell.store).unwrap().sessions().unwrap().iter())
+                        .all(|s| s.provider_id.is_none())
+                );
+                shell.close_resume_dialog(w, cx);
+            })
+            .unwrap();
+
+        // Once this folder has the session too, the same id starts its chat.
+        let here = project(window, cx);
+        keep(&home, &here, ID, "Rename the helper");
+        resume(window, ID, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.resume_dialog.is_none());
+                assert_eq!(shell.session_summaries.len(), before + 1);
+                let new = shell.workspace.active.unwrap();
+                assert!(shell.sessions[&new].read(cx).summary.has_messages);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[gpui::test]
+    fn a_session_of_another_checkout_starts_its_chat_in_that_checkout(cx: &mut TestAppContext) {
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        let here = project(window, cx);
+        let checkout = format!("{here}-feature");
+        let file = keep(&home, &checkout, ID, "Rename the helper");
+        window
+            .update(cx, |shell, w, cx| {
+                shell.resuming.insert(ID.into());
+                let focus = WorktreeFocus {
+                    path: checkout.clone(),
+                    branch: Some("feature".into()),
+                };
+                let located = Located::Checkout(Some(focus), file);
+                shell.resume_located(ID.into(), &here, false, located, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert!(shell.resuming.is_empty());
+                assert_eq!(shell.working_copy(), checkout);
+                let new = shell.workspace.active.unwrap();
+                let view = shell.sessions[&new].read(cx);
+                assert_eq!(view.summary.provider_id.as_deref(), Some(ID));
+                assert_eq!(view.summary.cwd, here);
+                // Where its turns run, and so where `--resume` looks.
+                assert_eq!(view.settings.worktree_cwd.as_deref(), Some(&*checkout));
+                assert_eq!(rows(shell, new).len(), 2);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[gpui::test]

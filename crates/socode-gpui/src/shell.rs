@@ -5165,7 +5165,7 @@ impl Shell {
         only_if_empty: bool,
         folder: Option<String>,
         in_selected_checkout: bool,
-        resume: Option<String>,
+        resume: Option<session_loading::Resume>,
         cx: &mut Context<Self>,
     ) {
         let store = self.store.clone();
@@ -5188,12 +5188,15 @@ impl Shell {
             return;
         }
         let navigation_revision = self.navigation_revision;
-        let resumed = resume.clone();
+        let resumed = resume.as_ref().map(|resume| resume.id.clone());
         let defaults = session_loading::NewSessionDefaults::read(choice, &cwd, cx).resuming(resume);
         let work = cx.background_executor().spawn({
             let cwd = cwd.clone();
             let worktree_cwd = copy.as_ref().map(|f| f.path.clone());
-            async move { defaults.create(&*locked(&store)?, &cwd, worktree_cwd) }
+            async move {
+                let history = defaults.resumed_history();
+                defaults.create_with_history(&mut *locked(&store)?, &cwd, worktree_cwd, history)
+            }
         });
         let previous = self.new_tab_task.take();
         self.new_tab_task = Some(cx.spawn(async move |this, cx| {
