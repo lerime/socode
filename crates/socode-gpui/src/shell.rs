@@ -109,6 +109,7 @@ mod space_reorder;
 mod sprint_mode;
 mod start_card;
 mod tab_router;
+mod tab_switcher;
 mod tool_bar;
 use tab_router::OpenIn;
 mod terminal_dock;
@@ -187,6 +188,8 @@ actions!(
         DismissMenu,
         NextTab,
         PreviousTab,
+        CycleNextTab,
+        CyclePreviousTab,
         ToggleSidebar,
         FocusSearch,
         SearchFiles,
@@ -384,8 +387,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(&format!("{modifier}-alt-right"), FocusPaneRight, context),
         KeyBinding::new(&format!("{modifier}-alt-up"), FocusPaneUp, context),
         KeyBinding::new(&format!("{modifier}-alt-down"), FocusPaneDown, context),
-        KeyBinding::new("ctrl-tab", NextTab, context),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, context),
+        KeyBinding::new("ctrl-tab", CycleNextTab, context),
+        KeyBinding::new("ctrl-shift-tab", CyclePreviousTab, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
     ]);
@@ -724,6 +727,11 @@ pub(crate) struct Shell {
     saved_everywhere: Option<(String, crate::everywhere::Tab)>,
     /// The command palette (⌘P).
     palette: Option<everywhere::PaletteOpen>,
+    /// The recent tabs list held open by ctrl-tab.
+    tab_switcher: Option<tab_switcher::TabSwitcher>,
+    /// The shortcut running now came from a native view that has the
+    /// keyboard (a browser page): this window sees none of its modifiers.
+    native_shortcut: bool,
     /// The browser's history window (⌘Y).
     browser_history: Option<browser_history::HistoryOpen>,
     /// The archive window (a project's "Show archived…").
@@ -1054,10 +1062,6 @@ pub(crate) struct Shell {
     observations: Vec<Subscription>,
     /// Terminals whose shell ended, closed on the next frame.
     exited_terminals: Vec<gpui::EntityId>,
-    /// Tests that exercise the dock open new terminals there, not as title
-    /// bar tabs.
-    #[cfg(test)]
-    pub(crate) terminals_in_dock: bool,
     generation: Arc<AtomicU64>,
     latest_state: Arc<Mutex<String>>,
     pub(crate) render_passes: usize,
@@ -1213,6 +1217,8 @@ impl Shell {
             everywhere: None,
             saved_everywhere: None,
             palette: None,
+            tab_switcher: None,
+            native_shortcut: false,
             browser_history: None,
             archive: None,
             shift_taps: Default::default(),
@@ -1439,8 +1445,6 @@ impl Shell {
             viewport_width: 1200.,
             viewport_height: 800.,
             exited_terminals: Vec::new(),
-            #[cfg(test)]
-            terminals_in_dock: false,
             code: Default::default(),
             observations: vec![
                 git_observation,
@@ -3365,6 +3369,9 @@ impl Shell {
         // Worktrees may have been added or removed outside the app meanwhile.
         if active {
             self.invalidate_rail_worktrees(cx);
+        } else {
+            // The modifier may be let go where this window cannot see it.
+            self.cancel_tab_switcher(cx);
         }
         self.refresh_notification_permission();
         cx.notify();
@@ -8610,6 +8617,7 @@ impl Render for Shell {
             });
         }
         self.sync_notices(window, cx);
+        self.sync_tab_switcher(cx);
         // The rail sliding between modes, or held by a swipe.
         if self.settle_mode_motion(window, cx) {
             window.request_animation_frame();
@@ -8636,9 +8644,11 @@ impl Render for Shell {
             // means Shift was used for something else.
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, window, cx| {
-                    this.shift_changed(&event.modifiers, window, cx)
+                    this.shift_changed(&event.modifiers, window, cx);
+                    this.tab_switcher_modifiers(&event.modifiers, window, cx)
                 },
             ))
+            .capture_key_down(cx.listener(Self::tab_switcher_key))
             .capture_key_down(
                 cx.listener(|this, _: &gpui::KeyDownEvent, _, _| this.shift_taps.reset()),
             )
@@ -8920,6 +8930,14 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.cycle(-1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &CycleNextTab, window, cx| this.switch_tab(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CyclePreviousTab, window, cx| {
+                    this.switch_tab(-1, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &VisitBack, window, cx| this.visit(-1, window, cx)))
             .on_action(cx.listener(|this, _: &VisitForward, window, cx| this.visit(1, window, cx)))
             .on_action(cx.listener(|this, _: &CloseAllTabs, window, cx| {
@@ -9239,6 +9257,7 @@ impl Render for Shell {
             .children(self.resource_modal(window, cx))
             .children(self.everywhere_modal(window, cx))
             .children(self.palette_modal(window, cx))
+            .children(self.tab_switcher_layer(cx))
             .children(self.browser_history_modal(window, cx))
             .children(self.archive_modal(window, cx))
             .children(self.git_overlays(window, cx))
@@ -11623,7 +11642,7 @@ mod tests {
                         shell.workspace.active.unwrap()
                     }
                     ClosingKind::Terminal => {
-                        shell.terminals_in_dock = false;
+                        shell.workspace.preferences.terminal_placement = "tab".into();
                         shell.split_title_terminal(w, cx);
                         shell.workspace.active.unwrap()
                     }
@@ -11896,7 +11915,7 @@ mod tests {
         });
         window
             .update(cx, |shell, w, cx| {
-                shell.terminals_in_dock = true;
+                shell.workspace.preferences.terminal_placement = "dock".into();
                 shell.open(b, w, cx);
                 shell.focus_active(w, cx);
             })

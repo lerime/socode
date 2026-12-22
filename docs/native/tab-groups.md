@@ -95,6 +95,11 @@ session marks with their working animation, `tab_label`).
   same row, for a chat in that project's main checkout.
   Empty strip space drags the window; a double click there starts a session
   in this group.
+- The terminal key (⌘J) opens a terminal tab too. With Settings → Terminal →
+  **New terminals open in** set to Terminal dock it toggles the dock instead
+  (`Shell::terminal_in_title`) and the footer shows its Terminal button; the
+  `+` row still adds a tab, without a key beside it, and terminals already
+  open stay where they are.
 - Tab menu: Close, Close Others, Close to the Right, Close All (all scoped to
   the group, pins kept), Pin/Unpin, Keep Open (previews), Split Right/Down,
   Send to Database (files), and for chats Rename, Copy Session ID, Archive,
@@ -131,10 +136,19 @@ session marks with their working animation, `tab_label`).
 | ⌘W | Close the focused tab (its group's MRU tab takes over; the last tab closes the group) |
 | ⌘⇧T | Reopen the scope's last closed tab, in its old group when that is still open (30 per scope, this run only) |
 | ⌘1…⌘8, ⌘9 | Tab n / last tab of the focused group |
-| ⌘⇧[ ⌘⇧], ctrl-tab | Previous / next tab in the focused group |
+| ⌘⇧[ ⌘⇧] | Previous / next tab in the focused group |
+| ctrl-tab, ctrl-⇧-tab | The focused group's recent tabs list (`shell/tab_switcher.rs`) |
 | ⌘D / ⌘⇧D | New session split right / below |
 | ⌘⌥ arrows | Focus the neighbouring group |
 
+- While ctrl is held, ctrl-tab lists the focused group's tabs, most recently
+  shown first, with the previous one highlighted: tab and ⇧tab move the
+  highlight, letting ctrl go shows that tab and escape keeps the current one,
+  so a tap flips between the last two tabs. The list is keyboard only (macOS
+  turns a click with ctrl held into a right click); a press outside it or
+  leaving the window closes it. From a focused browser page, or any other
+  native view that has the keyboard, the window does not see ctrl let go, so
+  ctrl-tab steps through the strip without the list.
 - Closing a chat's tab closes that tab only. It asks whether to archive the
   chat (Settings › General, "Closing a session tab"), never stops or deletes
   it, and never closes the files, terminals or pages it opened. Archiving a
