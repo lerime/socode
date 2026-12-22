@@ -288,6 +288,7 @@ impl Shell {
                 .child(crate::modal::scrim("resume-session-scrim"))
                 .child(
                     popover("resume-session-modal", Anchor::Center)
+.holds_text()
                         .modal_surface(self.workspace.boxy_layout())
                         .width(width)
                         .gap(0.)

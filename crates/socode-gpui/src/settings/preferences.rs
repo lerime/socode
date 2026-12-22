@@ -21,6 +21,9 @@ pub(crate) struct Preferences {
     /// Closing a session tab: "ask", "archive" (it leaves the sidebar too)
     /// or "keep" (only the tab closes; the session stays in the sidebar).
     pub close_session_tab: String,
+    /// Where Settings opens: "dialog" (over the workspace) or "window" (in
+    /// its place). Read through [`Preferences::settings_in_dialog`].
+    pub settings_placement: String,
     pub notes: bool,
     pub quick_composer: bool,
     /// Global search floats as a command panel instead of opening a page.
@@ -243,6 +246,7 @@ impl Default for Preferences {
             file_view_mode: "preview".into(),
             tab_animations: false,
             close_session_tab: "ask".into(),
+            settings_placement: "dialog".into(),
             notes: true,
             quick_composer: true,
             search_panel: false,
@@ -487,6 +491,11 @@ impl Preferences {
     /// A new emulator opens in a window of its own instead of a pane (B15).
     pub(crate) fn emulator_in_window(&self) -> bool {
         self.mobile_emulator_placement == "window"
+    }
+
+    /// Settings open in a dialog over the workspace instead of in its place.
+    pub(crate) fn settings_in_dialog(&self) -> bool {
+        self.settings_placement != "window"
     }
 
     /// Offers apps added since these preferences were saved. Runs once per
@@ -903,6 +912,17 @@ mod decoration_tests {
         let again: Preferences =
             serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         assert_eq!(again.terminal_placement, "dock");
+    }
+
+    #[test]
+    fn settings_open_in_a_dialog_until_the_full_window_is_chosen() {
+        assert!(Preferences::default().settings_in_dialog());
+        assert!(Preferences::fresh_install().settings_in_dialog());
+        let load = |json: &str| serde_json::from_str::<Preferences>(json).unwrap();
+        // A file saved before the setting existed, and a value of a later build.
+        assert_eq!(load(r#"{"sounds":true}"#).settings_placement, "dialog");
+        assert!(load(r#"{"settings_placement":"sheet"}"#).settings_in_dialog());
+        assert!(!load(r#"{"settings_placement":"window"}"#).settings_in_dialog());
     }
 
     #[test]

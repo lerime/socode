@@ -2918,6 +2918,10 @@ impl Conversation {
             ComposerMenu::Setting(ix) => self.mono_setting_menu(ix),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
     /// The model trigger: the composer's model menu.
     #[cfg(test)]
     pub(crate) fn toggle_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {

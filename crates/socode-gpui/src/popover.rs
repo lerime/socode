@@ -324,6 +324,7 @@ pub(crate) struct Popover {
     ignore: Vec<AnchorSlot>,
     on_dismiss: Option<Dismiss>,
     consume_outside_press: bool,
+    holds_text: bool,
     modal_classic: Option<bool>,
     animate: bool,
     /// Paint the opaque card even where the glass would blur what is behind.
@@ -343,6 +344,7 @@ pub(crate) fn popover(id: impl Into<ElementId>, anchor: Anchor) -> Popover {
         ignore: Vec::new(),
         on_dismiss: None,
         consume_outside_press: true,
+        holds_text: false,
         modal_classic: None,
         animate: true,
         opaque: false,
@@ -355,6 +357,11 @@ impl Popover {
     /// link menus let that press select text or open another link's menu.
     pub(crate) fn allow_outside_press(mut self) -> Self {
         self.consume_outside_press = false;
+        self
+    }
+    /// Text typed in it is lost when it closes: [`dismiss_all`] leaves it.
+    pub(crate) fn holds_text(mut self) -> Self {
+        self.holds_text = true;
         self
     }
     pub(crate) fn without_animation(mut self) -> Self {
@@ -529,6 +536,7 @@ impl Popover {
             ignore: self.ignore,
             on_dismiss: self.on_dismiss,
             consume_outside_press: self.consume_outside_press,
+            holds_text: self.holds_text,
         })
         .with_priority(self.priority)
     }
@@ -654,6 +662,7 @@ struct Placed {
     ignore: Vec<AnchorSlot>,
     on_dismiss: Option<Dismiss>,
     consume_outside_press: bool,
+    holds_text: bool,
 }
 impl IntoElement for Placed {
     type Element = Self;
@@ -755,6 +764,7 @@ impl Element for Placed {
         let anchor = self.anchor.bounds();
         let ignore = self.ignore.clone();
         let consume = self.consume_outside_press;
+        let holds_text = self.holds_text;
         let outside = move |position: &Point<Pixels>| {
             !surface.contains(position)
                 && !anchor.contains(position)
@@ -767,7 +777,7 @@ impl Element for Placed {
         // Then consume that press in bubble so the
         // content behind cannot act on it too; the next press reaches it.
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if !outside(&event.position) {
+            if !outside(&event.position) || (holds_text && event.position == BESIDE_ALL) {
                 return;
             }
             match phase {
@@ -777,6 +787,30 @@ impl Element for Placed {
             }
         });
     }
+}
+
+/// Where no popover is, nor anything else of a window.
+const BESIDE_ALL: Point<Pixels> = point(px(-1.), px(-1.));
+
+/// Closes the window's open menus and popovers as a press beside them does,
+/// except those that hold text. Not from within an update of what shows them.
+pub(crate) fn dismiss_all(window: &mut Window, cx: &mut App) {
+    let (pointer, modifiers) = (window.mouse_position(), window.modifiers());
+    let press = MouseDownEvent {
+        button: gpui::MouseButton::Left,
+        position: BESIDE_ALL,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    };
+    window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx);
+    // The press moved the pointer: put it back.
+    let back = gpui::MouseMoveEvent {
+        position: pointer,
+        pressed_button: None,
+        modifiers,
+    };
+    window.dispatch_event(gpui::PlatformInput::MouseMove(back), cx);
 }
 
 actions!(
