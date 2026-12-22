@@ -845,6 +845,9 @@ pub(crate) struct Shell {
     resume_dialog: Option<resume_session::ResumeDialog>,
     /// Provider session ids whose resumed chat is still being created.
     resuming: HashSet<String>,
+    /// The session a resume is looking for, and the search for its file;
+    /// dropped when the dialog closes, and the request with it.
+    resume_lookup: Option<(String, gpui::Task<()>)>,
     action_dialog: Option<actions::ActionDialog>,
     /// The onboarding, while it covers the window (`shell/onboard.rs`).
     onboarding: Option<onboard::OnboardingOpen>,
@@ -1294,6 +1297,7 @@ impl Shell {
             folder_dialog: None,
             resume_dialog: None,
             resuming: HashSet::new(),
+            resume_lookup: None,
             action_dialog: None,
             onboarding: None,
             actions_anchor: AnchorSlot::default(),

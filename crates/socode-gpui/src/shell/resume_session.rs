@@ -13,9 +13,10 @@ use socode_core::store::{ClaudeSessionPlace, place_claude_session};
 
 /// Where a session to resume was found.
 pub(super) enum Located {
-    /// In the checkout the chat was asked for, with its file; or nowhere,
-    /// and Claude Code says whether the session exists.
-    Here(Option<std::path::PathBuf>),
+    /// In the checkout the chat was asked for (`None` is the main one),
+    /// with its file; or nowhere that is known, and Claude Code says
+    /// whether the session can be resumed there.
+    Here(Option<WorktreeFocus>, Option<std::path::PathBuf>),
     /// In another checkout of the project: `None` is the main one.
     Checkout(Option<WorktreeFocus>, std::path::PathBuf),
     /// Only under a folder that is no checkout of the project.
@@ -34,8 +35,10 @@ fn locate(
     let files = account.claude_session_files(id);
     let here = asked.as_ref().map_or(project, |focus| &focus.path);
     match place_claude_session(&files, &[here]) {
-        ClaudeSessionPlace::Missing => return Located::Here(None),
-        ClaudeSessionPlace::Folder(_, file) => return Located::Here(Some(file)),
+        ClaudeSessionPlace::Folder(_, file) => return Located::Here(asked, Some(file)),
+        ClaudeSessionPlace::Missing | ClaudeSessionPlace::Unsure => {
+            return Located::Here(asked, None);
+        }
         ClaudeSessionPlace::Elsewhere(_) => {}
     }
     let mut checkouts = vec![None];
@@ -54,9 +57,9 @@ fn locate(
         .map(|checkout| checkout.as_ref().map_or(project, |focus| &focus.path))
         .collect();
     match place_claude_session(&files, &folders) {
-        ClaudeSessionPlace::Missing => Located::Here(None),
         ClaudeSessionPlace::Folder(ix, file) => Located::Checkout(checkouts.swap_remove(ix), file),
         ClaudeSessionPlace::Elsewhere(folder) => Located::Elsewhere(folder),
+        ClaudeSessionPlace::Missing | ClaudeSessionPlace::Unsure => Located::Here(asked, None),
     }
 }
 
@@ -122,7 +125,11 @@ impl Shell {
         cx.notify();
     }
 
+    /// Closes the dialog, and gives up the session it is still looking for.
     pub(super) fn close_resume_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, _search)) = self.resume_lookup.take() {
+            self.resuming.remove(&id);
+        }
         if self.resume_dialog.take().is_some() {
             self.focus_active(window, cx);
             cx.notify();
@@ -185,13 +192,22 @@ impl Shell {
             let (id, project) = (id.clone(), project.clone());
             async move { locate(&account, &id, &project, asked) }
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let located = located.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.resume_located(id, &project, here, located, window, cx)
-            });
-        })
-        .detach();
+        let search = cx.spawn_in(window, {
+            let id = id.clone();
+            async move |this, cx| {
+                let located = located.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    // Found: closing the dialog now gives nothing up.
+                    let search = this.resume_lookup.take();
+                    this.resume_located(id, &project, here, located, window, cx);
+                    drop(search);
+                });
+            }
+        });
+        // One search at a time: a newer request replaces an older one.
+        if let Some((replaced, _search)) = self.resume_lookup.replace((id, search)) {
+            self.resuming.remove(&replaced);
+        }
         Ok(())
     }
 
@@ -214,7 +230,15 @@ impl Shell {
             return;
         }
         let (here, file) = match located {
-            Located::Here(file) => (here, file),
+            Located::Here(asked, file) => {
+                // The checkout the file was looked for in, even when
+                // another one was selected meanwhile.
+                let selected = self.worktree_focus.get(project).map(|focus| &focus.path);
+                if here && selected != asked.as_ref().map(|focus| &focus.path) {
+                    self.set_worktree_focus(project, asked);
+                }
+                (here, file)
+            }
             Located::Checkout(focus, file) => {
                 self.set_worktree_focus(project, focus);
                 (true, Some(file))
@@ -338,10 +362,9 @@ impl Shell {
                                                 .text_size(px(11.))
                                                 .text_color(content(0.45))
                                                 .child(
-                                                    "The next message continues that session with Claude \
-                                                     Code. It must come from this folder and the same \
-                                                     Claude account. Its earlier messages are not \
-                                                     shown here.",
+                                                    "A Claude Code session of this project and Claude \
+                                                     account. The chat shows its earlier turns and \
+                                                     continues it in the checkout it ran in.",
                                                 ),
                                         }),
                                 )
@@ -359,12 +382,15 @@ impl Shell {
                                                 })),
                                         )
                                         .child(
-                                            crate::modal::primary_button(
-                                                "resume-confirm",
-                                                "Resume",
+                                            // Dimmed while the session is looked for.
+                                            crate::modal::disabled(
+                                                crate::modal::primary_button(
+                                                    "resume-confirm",
+                                                    "Resume",
+                                                ),
+                                                self.resume_lookup.is_some(),
                                             )
                                             .debug_selector(|| "resume-confirm".into())
-                                            .cursor_pointer()
                                             .on_click(
                                                 cx.listener(|this, _, window, cx| {
                                                     this.confirm_resume(window, cx)
@@ -694,6 +720,7 @@ mod tests {
                 };
                 let located = Located::Checkout(Some(focus), file);
                 shell.resume_located(ID.into(), &here, false, located, w, cx);
+                assert!(shell.resume_lookup.is_none());
             })
             .unwrap();
         cx.run_until_parked();
@@ -708,6 +735,89 @@ mod tests {
                 // Where its turns run, and so where `--resume` looks.
                 assert_eq!(view.settings.worktree_cwd.as_deref(), Some(&*checkout));
                 assert_eq!(rows(shell, new).len(), 2);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[gpui::test]
+    fn a_session_found_for_a_checkout_starts_there_whatever_is_selected_by_then(
+        cx: &mut TestAppContext,
+    ) {
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        let here = project(window, cx);
+        let checkout = format!("{here}-feature");
+        let file = keep(&home, &checkout, ID, "Rename the helper");
+        window
+            .update(cx, |shell, w, cx| {
+                shell.resuming.insert(ID.into());
+                // The main checkout is selected by the time the file is found.
+                assert_eq!(shell.working_copy(), here);
+                let asked = WorktreeFocus {
+                    path: checkout.clone(),
+                    branch: Some("feature".into()),
+                };
+                let located = Located::Here(Some(asked), Some(file));
+                shell.resume_located(ID.into(), &here, true, located, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                assert_eq!(shell.working_copy(), checkout);
+                let new = shell.workspace.active.unwrap();
+                let view = shell.sessions[&new].read(cx);
+                assert_eq!(view.summary.provider_id.as_deref(), Some(ID));
+                assert_eq!(view.settings.worktree_cwd.as_deref(), Some(&*checkout));
+                assert_eq!(rows(shell, new).len(), 2);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[gpui::test]
+    fn closing_the_dialog_gives_up_the_session_being_looked_for(cx: &mut TestAppContext) {
+        let window = setup(cx);
+        let home = claude_home(window, cx);
+        let here = project(window, cx);
+        keep(&home, &here, ID, "Rename the helper");
+        let before = window
+            .update(cx, |shell, w, cx| {
+                let visible = shell.workspace.active.unwrap();
+                shell.run_menu(MenuTarget::GroupAdd(visible), "resume-session", None, w, cx);
+                let dialog = shell.resume_dialog.as_ref().unwrap();
+                (dialog.input).update(cx, |input, cx| input.set_text(ID.into(), cx));
+                shell.session_summaries.len()
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, w, cx| {
+                shell.confirm_resume(w, cx);
+                // Still looking: the dialog waits for the answer.
+                assert!(shell.resume_dialog.is_some());
+                assert!(shell.resume_lookup.is_some() && shell.resuming.contains(ID));
+                shell.close_resume_dialog(w, cx);
+                assert!(shell.resume_lookup.is_none() && shell.resuming.is_empty());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.session_summaries.len(), before);
+                assert!(
+                    (locked(&shell.store).unwrap().sessions().unwrap().iter())
+                        .all(|s| s.provider_id.is_none())
+                );
+            })
+            .unwrap();
+        // Asked for again, the same id starts its chat.
+        resume(window, ID, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.resume_lookup.is_none());
+                assert_eq!(shell.session_summaries.len(), before + 1);
             })
             .unwrap();
         let _ = std::fs::remove_dir_all(home);

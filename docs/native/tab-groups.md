@@ -88,7 +88,8 @@ session marks with their working animation, `tab_label`).
   and is in no list until its first message. Claude Code resumes a session
   only in the folder it ran in: a session of another checkout of the
   project starts its chat in that checkout, and one of any other folder
-  starts none, the dialog naming the folder. An id a session in the app
+  starts none, the dialog naming the folder. Closing the dialog while the
+  session is looked for gives the request up. An id a session in the app
   already continues opens that session. The chat never counts as a blank
   one, so no other conversation takes its pane
   (`shell/resume_session.rs`). The project row's `+` in the rail has the
