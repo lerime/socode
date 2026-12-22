@@ -116,6 +116,9 @@ pub(super) struct NewSessionDefaults {
     account: socode_core::accounts::Profile,
     access: socode_core::agent::AccessMode,
     effort: Option<String>,
+    /// The provider's own session the first turn resumes
+    /// (`shell/resume_session.rs`).
+    resume: Option<String>,
 }
 
 impl NewSessionDefaults {
@@ -129,7 +132,15 @@ impl NewSessionDefaults {
                 .unwrap_or_default(),
             access: crate::conversation::default_access(cx),
             effort: crate::conversation::preferred_effort(kind.id(), cx),
+            resume: None,
         }
+    }
+
+    /// The session starts bound to the provider's session `id`, so its first
+    /// turn resumes that one instead of opening a new one.
+    pub(super) fn resuming(mut self, id: Option<String>) -> Self {
+        self.resume = id;
+        self
     }
 
     /// Create the session and save its starting settings.
@@ -145,8 +156,16 @@ impl NewSessionDefaults {
             account,
             access,
             effort,
+            resume,
         } = self;
-        let summary = store.create(kind.id(), cwd)?;
+        let mut summary = store.create(kind.id(), cwd)?;
+        if let Some(id) = resume {
+            store.provider_id(summary.id, &id)?;
+            // Its own title, so the first message does not rename it.
+            summary.title = format!("Resumed {}", id.chars().take(8).collect::<String>());
+            store.title(summary.id, &summary.title)?;
+            summary.provider_id = Some(id);
+        }
         let mut settings = new_session_settings(
             store
                 .desktop_preferences()

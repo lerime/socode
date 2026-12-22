@@ -2504,6 +2504,32 @@ mod tests {
         }));
     }
     #[test]
+    fn claude_resumes_a_saved_session_and_opens_a_new_one_only_without_it() {
+        let args = |provider_id: Option<&str>| {
+            let request = Request {
+                kind: Kind::Claude,
+                binary: "unused".into(),
+                cwd: "/tmp".into(),
+                prompt: "Hello".into(),
+                provider_id: provider_id.map(str::to_owned),
+                model: None,
+                settings: Default::default(),
+            };
+            launch_command(&request, Some("new"), false, false)
+                .unwrap()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        // A session that has an id before its first turn resumes it too.
+        let resumed = args(Some("saved"));
+        assert!(resumed.windows(2).any(|w| w == ["--resume", "saved"]));
+        assert!(!resumed.iter().any(|arg| arg == "--session-id"));
+        let fresh = args(None);
+        assert!(fresh.windows(2).any(|w| w == ["--session-id", "new"]));
+        assert!(!fresh.iter().any(|arg| arg == "--resume"));
+    }
+    #[test]
     fn claude_replayed_task_notification_result_does_not_end_the_turn() {
         let mut claude = protocol(Kind::Claude);
         let replayed = json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"","origin":{"kind":"task-notification"}});

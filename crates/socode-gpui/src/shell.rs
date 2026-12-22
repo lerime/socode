@@ -89,6 +89,7 @@ mod project_sleep;
 mod quick_composer;
 mod rails;
 mod remote_control;
+mod resume_session;
 #[cfg(test)]
 mod scratches_tests;
 mod search;
@@ -833,6 +834,9 @@ pub(crate) struct Shell {
     menu_rename_host: session_groups::RenameHost,
     link_dialog: Option<session_groups::LinkDialog>,
     folder_dialog: Option<chats::FolderDialog>,
+    resume_dialog: Option<resume_session::ResumeDialog>,
+    /// Provider session ids whose resumed chat is still being created.
+    resuming: HashSet<String>,
     action_dialog: Option<actions::ActionDialog>,
     /// The onboarding, while it covers the window (`shell/onboard.rs`).
     onboarding: Option<onboard::OnboardingOpen>,
@@ -1282,6 +1286,8 @@ impl Shell {
             menu_rename_host: session_groups::RenameHost::Rail,
             link_dialog: None,
             folder_dialog: None,
+            resume_dialog: None,
+            resuming: HashSet::new(),
             action_dialog: None,
             onboarding: None,
             actions_anchor: AnchorSlot::default(),
@@ -4718,6 +4724,20 @@ impl Shell {
         self.replace_blank_pane(id, cx);
         self.activate_session(id, window, cx);
     }
+    /// A chat nothing was asked of: no message, draft or running turn, and no
+    /// provider session waiting to be resumed (`shell/resume_session.rs`).
+    /// Such a chat may give way to another, or be the one a project opens on.
+    fn blank_chat(&self, id: i64, cx: &App) -> bool {
+        let s = self.session_metadata(id, cx);
+        !s.summary.has_messages
+            && s.summary.provider_id.is_none()
+            && !s.busy
+            && !s.has_saved_draft()
+            && self
+                .sessions
+                .get(&id)
+                .is_none_or(|v| v.read(cx).input.read(cx).content.is_empty())
+    }
     /// Opening a conversation that has no tab takes over a blank pane in the
     /// active tab instead of adding a tab, as in the desktop app.
     fn replace_blank_pane(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -4740,13 +4760,7 @@ impl Shell {
             let s = self.session_metadata(pane, cx);
             &s.summary.cwd == cwd
                 && socode_core::files::path_key(self.session_working_copy(pane, cx)) == working_copy
-                && !s.summary.has_messages
-                && !s.busy
-                && !s.has_saved_draft()
-                && self
-                    .sessions
-                    .get(&pane)
-                    .is_none_or(|v| v.read(cx).input.read(cx).content.is_empty())
+                && self.blank_chat(pane, cx)
         };
         let focused = self.workspace.tab_focus(tab);
         let Some(pane) = std::iter::once(focused)
@@ -5055,13 +5069,7 @@ impl Shell {
                 && socode_core::files::path_key(self.session_working_copy(*id, cx))
                     == socode_core::files::path_key(self.working_copy())
                 && !s.summary.archived
-                && !s.summary.has_messages
-                && !s.busy
-                && !s.has_saved_draft()
-                && self
-                    .sessions
-                    .get(id)
-                    .is_none_or(|v| v.read(cx).input.read(cx).content.is_empty())
+                && self.blank_chat(*id, cx)
                 && self.workspace.tab_of(*id).is_none()
                 && self
                     .workspace
@@ -5140,6 +5148,26 @@ impl Shell {
         in_selected_checkout: bool,
         cx: &mut Context<Self>,
     ) {
+        self.create_session_resuming(
+            choice,
+            only_if_empty,
+            folder,
+            in_selected_checkout,
+            None,
+            cx,
+        );
+    }
+    /// `create_session_target`, with the provider's own session the new
+    /// chat's first turn resumes.
+    fn create_session_resuming(
+        &mut self,
+        choice: new_chat_choice::NewChatChoice,
+        only_if_empty: bool,
+        folder: Option<String>,
+        in_selected_checkout: bool,
+        resume: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let store = self.store.clone();
         let cwd = self.workspace.project.clone();
         // Only an explicit new chat gets here while asleep: placing a blank
@@ -5160,7 +5188,8 @@ impl Shell {
             return;
         }
         let navigation_revision = self.navigation_revision;
-        let defaults = session_loading::NewSessionDefaults::read(choice, &cwd, cx);
+        let resumed = resume.clone();
+        let defaults = session_loading::NewSessionDefaults::read(choice, &cwd, cx).resuming(resume);
         let work = cx.background_executor().spawn({
             let cwd = cwd.clone();
             let worktree_cwd = copy.as_ref().map(|f| f.path.clone());
@@ -5175,6 +5204,9 @@ impl Shell {
             let _ = this.update_in(cx, |this, window, cx| {
                 if only_if_empty {
                     this.pending_project_blanks.remove(&blank_key);
+                }
+                if let Some(id) = &resumed {
+                    this.resuming.remove(id);
                 }
                 match result {
                     Ok((summary, settings)) => {
@@ -6421,6 +6453,9 @@ impl Shell {
                     format!("New in {}", project_name(path)).into(),
                     vec![
                         row("new-session", "New Session", "plus", &NewCodex).into(),
+                        MenuAction::new("resume-session", "Resume Session by ID\u{2026}")
+                            .icon("play")
+                            .into(),
                         row("new-terminal", "New Terminal", "terminal", &NewTerminal).into(),
                         row("new-browser", "New Browser", "globe", &NewBrowser).into(),
                     ],
@@ -6653,6 +6688,7 @@ impl Shell {
                 }
                 match action {
                     "new-session" => self.new_chat_from_rail(&path, window, cx),
+                    "resume-session" => self.open_resume_dialog(Some(path), window, cx),
                     "new-terminal" => self.new_terminal_in_project(&path, window, cx),
                     "new-browser" => self.new_browser_in_project(&path, window, cx),
                     _ => {}
@@ -8972,6 +9008,10 @@ impl Render for Shell {
                     this.close_folder_dialog(window, cx);
                     return;
                 }
+                if this.resume_dialog.is_some() {
+                    this.close_resume_dialog(window, cx);
+                    return;
+                }
                 if this.action_dialog.is_some() {
                     this.close_action_dialog(window, cx);
                     return;
@@ -9189,6 +9229,7 @@ impl Render for Shell {
             }))
             .children(self.link_modal(window, cx))
             .children(self.folder_modal(window, cx))
+            .children(self.resume_modal(window, cx))
             .children(self.action_modal(window, cx))
             // The onboarding floats over the app it sets up.
             .children(self.onboarding_modal(window))

@@ -75,8 +75,17 @@ session marks with their working animation, `tab_label`).
 
 - Tabs: icon + title + close; a dirty dot for unsaved files; italic for a
   preview. Pinned tabs are icon-only plates at the start.
-- Trailing `+` (New Session, New Terminal, New Browser, Open File…) opens in
-  this group; `⋯` (Split Right, Split Down, Equalize Sizes, Close Group).
+- Trailing `+` (New Session, Resume Session by ID…, New Terminal, New
+  Browser, Open File…) opens in this group; `⋯` (Split Right, Split Down,
+  Equalize Sizes, Close Group). Resume Session by ID… asks for a Claude Code
+  session id (a UUID, from a terminal or another editor, of this folder and
+  Claude account) and starts a Claude Code chat whose first message runs
+  `claude --resume <id>`; the earlier messages are not loaded into the
+  transcript. An id a session in the app already continues opens that
+  session. Until its first message the chat is in no list, but it never
+  counts as a blank chat, so no other conversation takes its pane
+  (`shell/resume_session.rs`). The project row's `+` in the rail has the
+  same row, for a chat in that project's main checkout.
   Empty strip space drags the window; a double click there starts a session
   in this group.
 - Tab menu: Close, Close Others, Close to the Right, Close All (all scoped to
