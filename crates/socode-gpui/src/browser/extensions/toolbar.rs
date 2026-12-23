@@ -277,7 +277,7 @@ fn start_engine_and_open(key: InstanceKey, tab: Option<i64>) {
     if STARTING.replace(true) {
         return;
     }
-    let Some((mut app, profiles)) = with(|rt| (rt.app.clone(), rt.profiles.clone())) else {
+    let Some((app, profiles)) = with(|rt| (rt.app.clone(), rt.profiles.clone())) else {
         STARTING.set(false);
         return;
     };
