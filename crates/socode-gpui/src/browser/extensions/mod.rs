@@ -130,6 +130,8 @@ pub(crate) enum Work {
 pub(crate) struct Runtime {
     pub app: AsyncApp,
     pub registry: Arc<Mutex<Registry>>,
+    /// The root of the browser profiles, which Chromium starts on.
+    pub profiles: PathBuf,
     /// Enabled extensions, by id.
     pub exts: HashMap<String, Arc<Ext>>,
     /// Those whose buttons show only in the extensions menu.
@@ -201,6 +203,7 @@ pub(crate) fn init(data_dir: Option<PathBuf>, cx: &mut App) {
         *r.borrow_mut() = Some(Runtime {
             app: cx.to_async(),
             registry: Arc::new(Mutex::new(registry)),
+            profiles: data_dir.join("Browser"),
             exts: HashMap::new(),
             unpinned: HashSet::new(),
             instances: HashMap::new(),

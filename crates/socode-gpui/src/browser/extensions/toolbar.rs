@@ -21,11 +21,16 @@ use serde_json::{Value, json};
 use socode_core::browser::{CdpClient, extensions::api};
 
 use super::{Ext, InstanceKey, spawn, with};
-use crate::theme::content;
+use crate::{
+    browser::{Engine, EngineState},
+    theme::content,
+};
 
 /// Chrome's popup size limits.
 const MIN: (i32, i32) = (25, 25);
 const MAX: (i32, i32) = (800, 600);
+/// How long a click waits for Chromium to start.
+const ENGINE_START: Duration = Duration::from_secs(20);
 /// A click this soon after a blur closed the popup is that same close.
 const REOPEN_GRACE: Duration = Duration::from_millis(400);
 
@@ -265,9 +270,44 @@ pub(crate) fn close_popup(key: &InstanceKey) {
     }
 }
 
+/// Chromium starts with the first page: on an empty tab a click may come
+/// before it, so it starts for the popup, which opens once it runs.
+fn start_engine_and_open(key: InstanceKey, tab: Option<i64>) {
+    thread_local!(static STARTING: Cell<bool> = const { Cell::new(false) });
+    if STARTING.replace(true) {
+        return;
+    }
+    let Some((mut app, profiles)) = with(|rt| (rt.app.clone(), rt.profiles.clone())) else {
+        STARTING.set(false);
+        return;
+    };
+    spawn(async move {
+        let engine = app.update(|cx| {
+            let engine = Engine::global(cx);
+            engine.update(cx, |engine, cx| engine.ensure(profiles, cx));
+            engine
+        });
+        let deadline = Instant::now() + ENGINE_START;
+        while Instant::now() < deadline
+            && engine.read_with(&app, |engine, _| engine.state == EngineState::Idle)
+        {
+            super::sleep(Duration::from_millis(50)).await;
+        }
+        STARTING.set(false);
+        // A failed start is in the log.
+        if crate::browser::engine_started() {
+            open_popup(&key, tab);
+        }
+    });
+}
+
 /// The button's click (or `action.openPopup`): opens the popup, or closes
 /// it if open. Without a popup page, `action.onClicked` fires instead.
 pub(crate) fn open_popup(key: &InstanceKey, tab: Option<i64>) {
+    if !crate::browser::engine_started() {
+        start_engine_and_open(key.clone(), tab);
+        return;
+    }
     if !super::instance::ensure(key) {
         return;
     }
