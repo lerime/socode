@@ -18,6 +18,7 @@ mod notifications;
 pub(crate) mod plugin_view;
 mod remote_control;
 mod response_menu;
+mod resume_form;
 mod subagent_view;
 pub(crate) use subagent_view::SubagentsChanged;
 #[cfg(test)]
@@ -35,7 +36,7 @@ use crate::{
         Align, Anchor, AnchorSlot, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
-    response_actions::{Request as ResponseRequest, Transfer},
+    response_actions::{ForkTurn, Request as ResponseRequest, Transfer},
     runtime::{Database, locked, run_turn},
     theme::*,
     transcript::TranscriptView,
@@ -135,6 +136,7 @@ pub(crate) struct MergeWorktree {
 }
 pub(crate) struct ChooseFolder(pub(crate) AnchorSlot);
 pub(crate) use connect::ConnectSession;
+pub(crate) use resume_form::{ResumeForm, ResumeSession};
 /// The review card asked to open the session's recorded changes.
 pub(crate) struct OpenSessionChanges(pub(crate) crate::review::ReviewTab);
 pub(crate) struct Conversation {
@@ -1147,8 +1149,15 @@ impl Conversation {
             settings.operator = false;
         }
         let summary = self.summary.clone();
+        let store = self.store.clone();
         cx.background_executor()
-            .spawn(async move { crate::runtime::prewarm(summary, settings) })
+            .spawn(async move {
+                // The first turn of a fork opens its session itself.
+                let forks = locked(&store).and_then(|store| store.pending_fork(summary.id));
+                if matches!(forks, Ok(None)) {
+                    crate::runtime::prewarm(summary, settings)
+                }
+            })
             .detach();
     }
     /// Starts a turn with `prompt`, first through plugins'
@@ -1511,12 +1520,18 @@ impl Conversation {
                         if update.turn_ready && !stopping {
                             this.follow_ups.ready = true;
                         }
+                        for id in update.follow_up_waiting {
+                            this.follow_up_waiting(&id);
+                        }
                         for id in update.follow_up_delivered {
                             if this.settings.mono.is_some() {
                                 this.mono_message_delivered(id, cx);
                             } else {
                                 this.follow_up_delivered(&id, cx);
                             }
+                        }
+                        for id in update.follow_up_withdrawn {
+                            this.follow_up_withdrawn(&id, cx);
                         }
                         for id in update.follow_up_refused {
                             this.follow_up_refused(&id, cx);
@@ -1685,6 +1700,7 @@ impl Conversation {
                             cx.emit(SessionChanged);
                         }
                         this.pump_follow_ups(cx);
+                        this.sync_waiting(cx);
                         if finished {
                             // A turn that replaced the process, or ran while
                             // Remote Control was switched, leaves it to ask.
@@ -1732,6 +1748,7 @@ impl EventEmitter<ChooseFolder> for Conversation {}
 impl EventEmitter<ConnectSession> for Conversation {}
 impl EventEmitter<OpenSessionChanges> for Conversation {}
 impl EventEmitter<Transfer> for Conversation {}
+impl EventEmitter<ForkTurn> for Conversation {}
 impl EventEmitter<composer_features::StartOrchestration> for Conversation {}
 impl EventEmitter<composer_features::StopOrchestration> for Conversation {}
 
@@ -1803,6 +1820,11 @@ impl Conversation {
             ResponseRequest::QuoteSelection { text } => self.mono_quote(text, window, cx),
             ResponseRequest::EditLastTurn { turn } => self.begin_edit_last_turn(*turn, window, cx),
             ResponseRequest::Draft { send } => self.draft_action(*send, cx),
+            ResponseRequest::TakeBack { id } => self.take_back(id),
+            ResponseRequest::Fork { turn } => cx.emit(ForkTurn {
+                turn: *turn,
+                running: self.busy,
+            }),
             ResponseRequest::OpenSubagent { id } => self.open_subagent(Some(id.clone()), cx),
             ResponseRequest::SaveNote {
                 turn,
@@ -2664,6 +2686,11 @@ impl Conversation {
             let menu = Menu::new(label, items, window, cx)
                 .width(width)
                 .style(style);
+            let menu = if kind == ComposerMenu::History {
+                menu.pinned_field()
+            } else {
+                menu
+            };
             match current {
                 Some(id) => menu.select_value(&id),
                 None => menu,
@@ -2894,7 +2921,7 @@ impl Conversation {
             }
             ComposerMenu::History => {
                 let entries = crate::prompt_history::entries(cx);
-                let items = if entries.is_empty() {
+                let prompts: Vec<MenuItem> = if entries.is_empty() {
                     vec![
                         MenuAction::new("prompt-history-empty", "No prompts yet")
                             .disabled(true)
@@ -2913,6 +2940,16 @@ impl Conversation {
                         })
                         .collect()
                 };
+                let mut items = Vec::new();
+                // A Mono's chat is one of its own: it goes to no other session.
+                if self.settings.mono.is_none() {
+                    let chat = cx.weak_entity();
+                    let form = cx.new(|cx| ResumeForm::new(chat, cx));
+                    let focus = form.read(cx).input.focus_handle(cx);
+                    items.push(MenuItem::Custom(form.into(), focus));
+                    items.push(MenuItem::Separator);
+                }
+                items.extend(prompts);
                 ("Recent prompts", items, 420., MenuStyle::Explorer)
             }
             ComposerMenu::Setting(ix) => self.mono_setting_menu(ix),
@@ -3035,6 +3072,8 @@ impl Conversation {
             self.save_follow_ups(cx);
         }
         self.follow_ups.ready = false;
+        self.follow_ups.waiting.clear();
+        self.sync_waiting(cx);
         self.clear_background();
         self.approvals.clear();
         self.questions.clear();
@@ -3619,7 +3658,8 @@ impl Conversation {
             )
     }
 
-    /// The clock beside Send: the prompts sent from any session.
+    /// The clock beside Send: the prompts sent from any session, under a
+    /// field for a session to resume by its id.
     fn history_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.menu_is(ComposerMenu::History);
         tool_pill("composer-history", "Recent prompts")

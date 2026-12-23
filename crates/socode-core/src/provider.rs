@@ -23,6 +23,7 @@ pub use commands::{
     prepare_prompt, supports_compact, NativeCommand, NativeSubcommand,
 };
 mod attachments;
+mod claude_servers;
 mod compaction;
 pub(crate) mod devin;
 mod discovery;
@@ -68,7 +69,8 @@ pub fn prewarm(request: Request) {
         .provider_id
         .is_none()
         .then(lifecycle::claude_session_id);
-    let Ok(mut command) = launch_command(&request, session.as_deref(), false, false) else {
+    let Ok((mut command, servers)) = launch_command(&request, session.as_deref(), false, false)
+    else {
         return;
     };
     command
@@ -77,7 +79,7 @@ pub fn prewarm(request: Request) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process::isolate(&mut command);
-    parked::prewarm(command, request, session);
+    parked::prewarm(command, servers, request, session);
 }
 pub fn keep_idle_agents(ids: Vec<i64>) {
     parked::keep(ids);
@@ -87,6 +89,26 @@ pub fn keep_idle_agents(ids: Vec<i64>) {
 /// provider session (`--resume`, `thread/resume`, `session/load`) cold.
 pub fn retire_idle_sessions(ids: &std::collections::HashSet<i64>) -> usize {
     parked::retire_owners(ids)
+}
+/// An agent process kept running between turns so the next message starts
+/// at once (Settings → Performance, "Keep idle agents ready").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleAgent {
+    pub pid: u32,
+    /// The conversation it waits for; none for one prewarmed while typing.
+    pub owner: Option<i64>,
+    pub idle_since: std::time::Instant,
+}
+/// The idle agents of every provider, for the Memory panel.
+pub fn idle_agents() -> Vec<IdleAgent> {
+    parked::idle_entries()
+        .into_iter()
+        .map(|(pid, idle_since, owner)| IdleAgent {
+            pid,
+            owner,
+            idle_since,
+        })
+        .collect()
 }
 /// MCP credentials changed (a sign-in): warm `kind` processes still hold the
 /// old connections, so the next turn starts a fresh one that resumes the
@@ -135,7 +157,12 @@ pub struct Request {
 pub enum Event {
     Ready,
     Commands(Vec<NativeCommand>),
+    /// The provider took the message in; what it writes next answers it.
     FollowUp(crate::follow_up::Message),
+    /// The provider holds the message and reads it after its current step.
+    FollowUpWaiting(String),
+    /// A waiting message was taken back before the provider read it.
+    FollowUpWithdrawn(String),
     FollowUpRefused {
         id: String,
         error: String,
@@ -435,11 +462,20 @@ struct Protocol {
     previous_turn: Option<String>,
     interrupt_id: Option<String>,
     claude_prompt_sent: bool,
+    /// The new process has not said yet that it has its MCP servers.
+    claude_servers_pending: bool,
     claude_result_seen: bool,
     claude_usage_limit: Option<crate::usage::Limit>,
     claude_resume_at: Option<Instant>,
     follow_up_ready: bool,
     steering: HashMap<String, (crate::follow_up::Message, Instant)>,
+    /// Messages Claude Code has queued and not read yet, by their uuid. It
+    /// answers one left at the end of a turn in a turn of its own.
+    claude_unread: std::collections::HashSet<String>,
+    /// Tool calls asked to go on in the background to let those through.
+    claude_moved: std::collections::HashSet<String>,
+    /// How long a finished turn waits for Claude to start on those.
+    claude_read_by: Option<Instant>,
     request: Request,
     emitted: HashMap<String, String>,
     claude_message: usize,
@@ -485,11 +521,15 @@ impl Protocol {
             previous_turn: None,
             interrupt_id: None,
             claude_prompt_sent: false,
+            claude_servers_pending: false,
             claude_result_seen: false,
             claude_usage_limit: None,
             claude_resume_at: None,
             follow_up_ready: false,
             steering: HashMap::new(),
+            claude_unread: Default::default(),
+            claude_moved: Default::default(),
+            claude_read_by: None,
             emitted: HashMap::new(),
             claude_message: 0,
             begun: false,
@@ -576,6 +616,9 @@ impl Protocol {
             }
         }
         if self.request.kind == Kind::Claude {
+            if let Some(events) = self.claude_read(&v) {
+                return Ok(events);
+            }
             if let Some(events) = self.remote_response(&v) {
                 return Ok(events);
             }
@@ -594,7 +637,13 @@ impl Protocol {
                 }
                 return Ok(events);
             }
-            if v["type"] == "control_response"
+            if claude_servers::answers(&v) {
+                self.claude_servers_pending = false;
+                if !claude_servers::accepted(&v, &self.request.binary) && !self.claude_prompt_sent {
+                    return Err(claude_servers::REFUSED.into());
+                }
+            }
+            if (v["type"] == "control_response" && !self.claude_servers_pending)
                 || (v["type"] == "system"
                     && matches!(v["subtype"].as_str(), Some("init" | "initialized")))
             {
@@ -611,7 +660,13 @@ impl Protocol {
             }
         }
         let mut activity_events = Vec::new();
-        if self.activity(&v, &mut activity_events) {
+        let consumed = self.activity(&v, &mut activity_events);
+        // A command can move only once Claude Code made it a task, a few
+        // seconds in, which may be after the message was sent.
+        if v["subtype"] == "task_started" {
+            self.make_way(stdin)?;
+        }
+        if consumed {
             return Ok(activity_events);
         }
         if let Some(events) = self.steer_response(&v) {
@@ -772,6 +827,11 @@ impl Protocol {
                             // provider context without serializing its history.
                             params["excludeTurns"] = true.into();
                             "thread/resume"
+                        } else if let Some(fork) = &self.request.settings.fork {
+                            params["threadId"] = fork.session.clone().into();
+                            params["lastTurnId"] = fork.turn.clone().into();
+                            params["excludeTurns"] = true.into();
+                            "thread/fork"
                         } else {
                             "thread/start"
                         };
@@ -1004,7 +1064,7 @@ impl Protocol {
                         }
                     }
                     "control_response" if v["response"]["request_id"] == "native-init" => {
-                        self.claude_prompt(stdin)?;
+                        // Sent above, once the process has its servers.
                     }
                     "stream_event" => {
                         let e = &v["event"];
@@ -1066,6 +1126,11 @@ impl Protocol {
                             return Err(self.claude_error(error, &v));
                         }
                         if v["parent_tool_use_id"].is_null() {
+                            // The turn's last message is where a fork of the
+                            // conversation after it ends.
+                            if let Some(id) = v["uuid"].as_str() {
+                                events.push(Event::TurnId(id.into()));
+                            }
                             if let Some(used) = crate::context::claude_used(&v["message"]["usage"])
                             {
                                 self.compacted_used = None;
@@ -1213,7 +1278,12 @@ impl Protocol {
                             );
                         }
                         self.claude_result_seen = true;
-                        if self.activities.claude_background.is_empty()
+                        let unread = !self.claude_unread.is_empty();
+                        self.claude_read_by =
+                            unread.then(|| Instant::now() + follow_up::READ_GRACE);
+                        if unread {
+                            events.push(Event::Status("Working…".into()));
+                        } else if self.activities.claude_background.is_empty()
                             && self.activities.claude_pending.is_empty()
                             && self.claude_resume_at.is_none()
                         {
@@ -1730,13 +1800,15 @@ fn run_process(
     run_operation(request, cancel, controls, probe, false, false, emit)
 }
 
-/// The provider process a turn of `request` runs in, ready to spawn.
+/// The provider process a turn of `request` runs in, ready to spawn, and the
+/// MCP servers to give a Claude Code once it runs (`claude_servers`).
 fn launch_command(
     request: &Request,
     claude_new_session: Option<&str>,
     probe: bool,
     command_probe: bool,
-) -> Result<Command, String> {
+) -> Result<(Command, Option<claude_servers::Servers>), String> {
+    let mut live_servers = None;
     let mut command = Command::new(&request.binary);
     crate::scm::shell::apply_gui_env(&mut command);
     command.envs(&request.settings.environment);
@@ -1900,7 +1972,9 @@ fn launch_command(
             if !system.is_empty() {
                 command.args(["--append-system-prompt", &system.join("\n\n")]);
             }
-            if !servers.is_empty() {
+            if !servers.is_empty() && claude_servers::supported(&request.binary) {
+                live_servers = Some(servers);
+            } else if !servers.is_empty() {
                 command.args(["--mcp-config", &json!({"mcpServers":servers}).to_string()]);
             }
             if !allowed.is_empty() {
@@ -1942,8 +2016,14 @@ fn launch_command(
             }
             if let Some(id) = &request.provider_id {
                 command.args(["--resume", id]);
-            } else if let Some(id) = claude_new_session {
-                command.args(["--session-id", id]);
+            } else {
+                if let Some(fork) = &settings.fork {
+                    command.args(["--resume", &fork.session, "--fork-session"]);
+                    command.args(["--resume-session-at", &fork.turn]);
+                }
+                if let Some(id) = claude_new_session {
+                    command.args(["--session-id", id]);
+                }
             }
             if let Some(model) = claude_model(request) {
                 command.args(["--model", &model]);
@@ -1964,7 +2044,7 @@ fn launch_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     process::isolate(&mut command);
-    Ok(command)
+    Ok((command, live_servers))
 }
 
 fn run_operation(
@@ -1997,7 +2077,7 @@ fn run_operation(
             );
         }
     }
-    let mut command = launch_command(
+    let (mut command, mut servers) = launch_command(
         &request,
         claude_new_session.as_deref(),
         probe,
@@ -2006,6 +2086,8 @@ fn run_operation(
     if cancel.load(Ordering::Relaxed) {
         return Err("Stopped".into());
     }
+    // To start over with, should this Claude Code turn its servers down.
+    let again = servers.is_some().then(|| request.clone());
     let eligible = !probe && !command_probe && !request.settings.text_only;
     let attach = request.kind == Kind::Claude
         && request.settings.remote_turn == crate::agent::RemoteTurn::Attach;
@@ -2015,6 +2097,9 @@ fn run_operation(
         // The turn runs in the process that announced it, whatever the
         // conversation's settings are by now.
         Some(parked::take_remote().ok_or("The Remote Control turn is no longer running")?)
+    } else if request.settings.fork.is_some() {
+        // A process that waits for a new conversation has none to fork.
+        None
     } else {
         parked::take(&request)
     };
@@ -2060,7 +2145,7 @@ fn run_operation(
                     request.settings.extra_instructions.as_deref(),
                     launch.instructions.as_deref(),
                 );
-                command =
+                (command, servers) =
                     launch_command(&with, claude_new_session.as_deref(), probe, command_probe)?;
             }
             launch_hook::apply_env(&mut command, &launch.env);
@@ -2118,10 +2203,8 @@ fn run_operation(
                 json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"socode_native","title":"SOCode","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}}),
             )?;
         } else {
-            write_json(
-                &mut stdin,
-                json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
-            )?;
+            protocol.claude_servers_pending = servers.is_some();
+            claude_servers::initialize(&mut stdin, servers.as_ref())?;
         }
         let mut pending_bytes = 0;
         let mut last_emit = Instant::now();
@@ -2149,6 +2232,8 @@ fn run_operation(
                             }
                         } else if matches!(control.decision, Decision::StopTask) {
                             protocol.stop_task(&control.id, &mut stdin)?;
+                        } else if matches!(control.decision, Decision::Withdraw) {
+                            protocol.withdraw(&control.id, &mut stdin)?;
                         } else {
                             protocol.respond(control, &mut stdin)?;
                         }
@@ -2342,6 +2427,21 @@ fn run_operation(
             }
         }
     })();
+    if let Some(request) = again.filter(|_| {
+        !cancel.load(Ordering::Relaxed)
+            && matches!(&result, Err(error) if error == claude_servers::REFUSED)
+    }) {
+        drop(wire);
+        return run_operation(
+            request,
+            cancel,
+            controls,
+            probe,
+            compact,
+            command_probe,
+            emit,
+        );
+    }
     // Cancellation can arrive while publishing an event batch. Its callback
     // then returns Stopped before the next receive-loop iteration can interrupt.
     if cancel.load(Ordering::Relaxed) && protocol.interrupt_id.is_none() {
@@ -2547,6 +2647,7 @@ mod tests {
             };
             launch_command(&request, Some("new"), false, false)
                 .unwrap()
+                .0
                 .get_args()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -2558,6 +2659,80 @@ mod tests {
         let fresh = args(None);
         assert!(fresh.windows(2).any(|w| w == ["--session-id", "new"]));
         assert!(!fresh.iter().any(|arg| arg == "--resume"));
+    }
+    fn fork_point(provider: &str) -> crate::store::ForkPoint {
+        crate::store::ForkPoint {
+            provider: provider.into(),
+            account_id: crate::accounts::DEFAULT.into(),
+            cwd: "/tmp".into(),
+            session: "source".into(),
+            turn: "last".into(),
+        }
+    }
+    #[test]
+    fn claude_forks_a_session_at_a_message_into_a_new_one() {
+        let request = Request {
+            kind: Kind::Claude,
+            binary: "unused".into(),
+            cwd: "/tmp".into(),
+            prompt: "Hello".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings {
+                fork: Some(fork_point("claude")),
+                ..Default::default()
+            },
+        };
+        let args: Vec<_> = launch_command(&request, Some("new"), false, false)
+            .unwrap()
+            .0
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let fork = [
+            "--resume",
+            "source",
+            "--fork-session",
+            "--resume-session-at",
+            "last",
+        ];
+        assert!(args.windows(5).any(|w| w == fork));
+        assert!(args.windows(2).any(|w| w == ["--session-id", "new"]));
+    }
+    #[test]
+    fn codex_forks_a_thread_through_a_turn() {
+        let mut codex = protocol(Kind::Codex);
+        codex.request.settings.fork = Some(fork_point("codex"));
+        let mut out = Vec::new();
+        codex.frame(json!({"id":1,"result":{}}), &mut out).unwrap();
+        let sent = String::from_utf8(out).unwrap();
+        let fork: Value = serde_json::from_str(sent.lines().last().unwrap()).unwrap();
+        assert_eq!(fork["method"], "thread/fork");
+        assert_eq!(fork["params"]["threadId"], "source");
+        assert_eq!(fork["params"]["lastTurnId"], "last");
+        let events = codex
+            .frame(
+                json!({"id":2,"result":{"thread":{"id":"forked"}}}),
+                &mut Vec::new(),
+            )
+            .unwrap();
+        assert!(events.contains(&Event::SessionId("forked".into())));
+    }
+    #[test]
+    fn claude_names_the_message_a_turn_ends_with() {
+        let mut claude = protocol(Kind::Claude);
+        let message = |parent: Value| {
+            json!({"type":"assistant","uuid":"message","parent_tool_use_id":parent,
+                "message":{"content":[{"type":"text","text":"Done"}]}})
+        };
+        let own = claude.frame(message(Value::Null), &mut Vec::new()).unwrap();
+        assert!(own.contains(&Event::TurnId("message".into())));
+        let subagent = claude
+            .frame(message("call".into()), &mut Vec::new())
+            .unwrap();
+        assert!(!subagent
+            .iter()
+            .any(|event| matches!(event, Event::TurnId(_))));
     }
     #[test]
     fn claude_session_that_cannot_be_resumed_fails_the_turn_in_plain_words() {

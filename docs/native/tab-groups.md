@@ -58,8 +58,11 @@ commits) decide dedup and placement:
 2. **Target group** (`spot`). An explicit group (a strip's `+`, a drop,
    Reopen) wins. Otherwise the focused group, except that files never cover a
    chat or terminal: they go to the group showing an editor, else one holding
-   one, else a new group split to the right of the focused one. The scope's
-   first tab starts its title tab.
+   one, else a new group split to the right of the focused one. In Dev mode a
+   new browser page splits to the right while the title tab has a single pane,
+   and joins the focused group once it has more; a page's popups stay in their
+   opener's group. A page an agent opens waits hidden in its chat's group and
+   follows the same rule once the agent shows it. The scope's first tab starts its title tab.
 3. **Preview.** A single click in the explorer, Changes, search results or
    history opens a *preview* (`OpenIn::PREVIEW`, italic title). The group's
    next preview replaces it in place unless it has unsaved edits. Opening it
@@ -75,26 +78,40 @@ session marks with their working animation, `tab_label`).
 
 - Tabs: icon + title + close; a dirty dot for unsaved files; italic for a
   preview. Pinned tabs are icon-only plates at the start.
-- Trailing `+` (New Session, Resume Session by ID…, New Terminal, New
-  Browser, Open File…) opens in this group; `⋯` (Split Right, Split Down,
-  Equalize Sizes, Close Group). Resume Session by ID… asks for a Claude Code
-  session id (a UUID, from a terminal or another editor, of this folder and
-  Claude account) and starts a Claude Code chat whose first message runs
-  `claude --resume <id>`. The transcript starts with the session's earlier
-  messages, answers and tool calls, read from the file the account's Claude
-  Code keeps it in (`projects/<folder>/<id>.jsonl`; subagents' turns and
-  Claude Code's own notes are left out, `store/claude_session.rs`), under
-  the name Claude Code gave the session; without a file it starts empty
-  and is in no list until its first message. Claude Code resumes a session
-  only in the folder it ran in: a session of another checkout of the
-  project starts its chat in that checkout, and one of any other folder
-  starts none, the dialog naming the folder. An id a session in the app
-  already continues opens that session. The chat never counts as a blank
-  one, so no other conversation takes its pane
-  (`shell/resume_session.rs`). The project row's `+` in the rail has the
-  same row, for a chat in that project's main checkout.
+- Trailing `+` (New Session, New Terminal, New Browser, Open File…) opens in
+  this group; `⋯` (Split Right, Split Down, Equalize Sizes, Close Group).
   Empty strip space drags the window; a double click there starts a session
   in this group.
+- A session that began outside the app is opened by its id (a UUID) from the
+  field above the composer's recent prompts, the clock beside Send
+  (`conversation/resume_form.rs`, `shell/resume_session.rs`). The id is
+  looked for among the sessions the project's Claude Code and Codex accounts
+  and Antigravity keep on this computer, the chat's own provider first
+  (`store/provider_session.rs`), and a chat of that provider starts whose
+  first message continues the session. The transcript starts with the
+  session's earlier messages, answers and tool calls, read from the
+  provider's file, under the name the provider gave the session. A session
+  of another checkout of the project starts its chat in that checkout; one of
+  any other folder starts none and the field names the folder, as it does for
+  an id that is not found and a thread Codex has archived. A session whose
+  file does not say clearly which folder it is of is not refused: it starts
+  where it was asked for. Closing the menu during the search gives it up. An
+  id a session in the app already continues opens that session. The chat takes the place of a
+  blank one it was asked for from.
+- A Claude Code session is also picked from a list: a project's All
+  conversations… window (`archive_view.rs`) has, beside the shelves Active
+  and Archived, a third one for one project, Claude Code. It lists the
+  sessions the Claude Code of the project's account keeps for the project's
+  checkouts that no session of the app continues yet, last written first, by
+  the name Claude Code gave each (else the first line of its first prompt,
+  else the start of its id); opening a row resumes that session as above. The
+  list is read when the shelf is first shown, off the UI thread, and given up
+  when the window closes: file names and times first, then the first and last
+  64 KiB of each of the 200 most recent files
+  (`store/claude_session/list.rs`). Files without a conversation of their own
+  (empty, or a subagent's only) are left out, and so is a session whose lines
+  say it ran in another folder that Claude Code keeps under the same name
+  (`my_app` and `my-app`); resuming by id refuses that one too.
 - The terminal key (⌘J) opens a terminal tab too. With Settings → Terminal →
   **New terminals open in** set to Terminal dock it toggles the dock instead
   (`Shell::terminal_in_title`) and the footer shows its Terminal button; the

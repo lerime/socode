@@ -447,6 +447,12 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "settings placement full window dialog modal popup overlay",
     ),
     (
+        "branch-click",
+        Section::General,
+        "Clicking a branch",
+        "git branches popup checkout switch actions menu click jetbrains intellij",
+    ),
+    (
         "tab-animations",
         Section::General,
         "Tab animations",

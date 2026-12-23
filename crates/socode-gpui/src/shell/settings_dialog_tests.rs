@@ -526,22 +526,27 @@ fn opening_it_closes_the_palette_and_returns_to_before_it(cx: &mut TestAppContex
 
 #[gpui::test]
 fn a_dialog_being_typed_in_stays_open(cx: &mut TestAppContext) {
-    let (window, _, _) = setup(cx);
+    let (window, session, _) = setup(cx);
     window
-        .update(cx, |shell, w, cx| shell.open_resume_dialog(None, w, cx))
+        .update(cx, |shell, w, cx| {
+            let project = shell.workspace.project.clone();
+            let groups = shell.groups.entry(project).or_default();
+            let folder = groups.create_folder(&[session], "folder".into()).unwrap();
+            shell.open_folder_dialog(folder, w, cx);
+        })
         .unwrap();
     cx.run_until_parked();
     let cx = &mut VisualTestContext::from_window(window.into(), cx);
     cx.simulate_input("1234");
     open(window, Section::General, cx);
     window
-        .update(cx, |shell, _, _| assert!(shell.resume_dialog.is_some()))
+        .update(cx, |shell, _, _| assert!(shell.folder_dialog.is_some()))
         .unwrap();
     // It is in front, and Escape reaches it first.
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     window
-        .update(cx, |shell, _, _| assert!(shell.resume_dialog.is_none()))
+        .update(cx, |shell, _, _| assert!(shell.folder_dialog.is_none()))
         .unwrap();
     assert!(is_open(window, cx) && dialog_focused(window, cx));
 }

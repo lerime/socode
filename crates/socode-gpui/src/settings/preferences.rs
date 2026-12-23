@@ -24,6 +24,9 @@ pub(crate) struct Preferences {
     /// Where Settings opens: "dialog" (over the workspace) or "window" (in
     /// its place). Read through [`Preferences::settings_in_dialog`].
     pub settings_placement: String,
+    /// A click on a branch in the Git branches popup: "checkout" (switch to
+    /// it at once) or "actions" (open its actions, Checkout first).
+    pub branch_click: String,
     pub notes: bool,
     pub quick_composer: bool,
     /// Global search floats as a command panel instead of opening a page.
@@ -247,6 +250,7 @@ impl Default for Preferences {
             tab_animations: false,
             close_session_tab: "ask".into(),
             settings_placement: "dialog".into(),
+            branch_click: "checkout".into(),
             notes: true,
             quick_composer: true,
             search_panel: false,
@@ -899,6 +903,19 @@ mod decoration_tests {
             serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
         again.migrate();
         assert!(!again.browser_external_cdp);
+    }
+
+    #[test]
+    fn a_branch_click_checks_out_until_actions_are_chosen() {
+        assert_eq!(Preferences::default().branch_click, "checkout");
+        assert_eq!(Preferences::fresh_install().branch_click, "checkout");
+        // A file saved before the setting existed.
+        let mut saved: Preferences = serde_json::from_str(r#"{"sounds":true}"#).unwrap();
+        assert_eq!(saved.branch_click, "checkout");
+        saved.branch_click = "actions".into();
+        let again: Preferences =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(again.branch_click, "actions");
     }
 
     #[test]

@@ -51,6 +51,7 @@ mod emulator_panes;
 mod emulator_selftest;
 mod everywhere;
 mod file_panes;
+mod fork_session;
 mod group_strip;
 mod harness_footer;
 mod idle_agents;
@@ -60,6 +61,7 @@ mod image_notes;
 mod keep_awake;
 mod layout;
 mod live_agents;
+mod memory_sources;
 pub(crate) mod modes;
 mod modes_ui;
 mod mono_panes;
@@ -80,6 +82,7 @@ mod plugin_usage;
 mod plugin_worktrees;
 mod pr_conflicts;
 mod project_rail;
+mod project_rail_drag;
 mod project_rail_subagents;
 mod project_rail_tree;
 mod project_rail_worktrees;
@@ -136,6 +139,7 @@ mod worktrees;
 use crate::{
     conversation::{Conversation, SessionChanged},
     input,
+    memory_panel::MemoryPanel,
     notes::Notes,
     pane_layout::{Edge, LayoutLeaf, Rect, SplitDir},
     pane_motion::PaneSlide,
@@ -144,7 +148,6 @@ use crate::{
         Align, Anchor, AnchorSlot, Flyout, Menu, MenuAction, MenuEvent, MenuItem, MenuStyle, Side,
         menu_popover, popover,
     },
-    resource_pressure::{ResourceMonitor, StopSession},
     response_actions::Transfer,
     right_panel::{PanelEvent, RightPanel},
     runtime::{Database, locked},
@@ -755,12 +758,18 @@ pub(crate) struct Shell {
     /// The sidebar rails under orchestrators and /operator threads.
     rails: rails::Rails,
     usage_footer: Entity<UsageFooter>,
-    /// The footer's high-usage chip and its running-work dialog.
-    resources: Entity<ResourceMonitor>,
+    /// The footer's Memory item and its panel (`memory_panel`).
+    memory: Entity<MemoryPanel>,
     sidebar_frame: Entity<Chrome>,
     projects_frame: Entity<Chrome>,
     project_rail_list: project_rail::ProjectRailList,
     project_rail_drag: Option<project_rail::ProjectRailDrag>,
+    /// A session or folder dragged in the project tree.
+    tree_drag: Option<project_rail_drag::TreeDrag>,
+    /// The press that ended a tree drag must not click its row.
+    tree_skip_click: bool,
+    /// Scrolls the tree while a drag waits at its edge.
+    tree_scroll: Option<gpui::Task<()>>,
     space_reorder: space_reorder::SpaceReorder,
     project_resize: Option<(Pixels, f32)>,
     classic_sidebar_tab: classic_sidebar::ClassicSidebarTab,
@@ -843,9 +852,12 @@ pub(crate) struct Shell {
     menu_rename_host: session_groups::RenameHost,
     link_dialog: Option<session_groups::LinkDialog>,
     folder_dialog: Option<chats::FolderDialog>,
-    resume_dialog: Option<resume_session::ResumeDialog>,
     /// Provider session ids whose resumed chat is still being created.
     resuming: HashSet<String>,
+    /// Forks being created, by source and turn (`shell/fork_session.rs`).
+    forking: HashSet<(i64, usize)>,
+    /// The provider session being looked for.
+    resume_lookup: Option<resume_session::ResumeLookup>,
     action_dialog: Option<actions::ActionDialog>,
     /// The onboarding, while it covers the window (`shell/onboard.rs`).
     onboarding: Option<onboard::OnboardingOpen>,
@@ -1195,15 +1207,20 @@ impl Shell {
                 }
             }
         });
-        let resources = cx.new(ResourceMonitor::new);
-        let resource_observation = cx.observe(&resources, |_, _, cx| cx.notify());
-        let resource_stops = cx.subscribe(&resources, |this, _, StopSession(id), cx| {
-            if let Some(session) = this.sessions.get(id) {
-                session.update(cx, |session, cx| session.stop_if_busy(cx));
-            } else if let Some(m) = this.monos.clone() {
-                m.update(cx, |m, cx| m.stop_session(*id, cx));
-            }
-        });
+        // The panel reads the shell for each sample and hands back what only
+        // the shell can do; both hold the shell weakly.
+        let memory = {
+            let shell = cx.weak_entity();
+            let collect: crate::memory_panel::Collect = std::rc::Rc::new({
+                let shell = shell.clone();
+                move |cx: &mut App| shell.upgrade().map(|s| s.read(cx).memory_inputs(cx))
+            });
+            let dispatch: crate::memory_panel::Dispatch =
+                std::rc::Rc::new(move |event, window, cx| {
+                    let _ = shell.update(cx, |shell, cx| shell.on_memory_event(event, window, cx));
+                });
+            cx.new(|cx| MemoryPanel::new(collect, dispatch, cx))
+        };
         let worktree_focus = workspace.worktree_focus.clone();
         let session_worktrees = sidebar_metadata.worktrees;
         let notification_state = notifications::State::new(&workspace, cx);
@@ -1235,11 +1252,14 @@ impl Shell {
             started_by: sidebar_metadata.started_by,
             rails: Default::default(),
             usage_footer: cx.new(|cx| UsageFooter::new(active_kind, cx)),
-            resources,
+            memory,
             sidebar_frame,
             projects_frame,
             project_rail_list: project_rail::ProjectRailList::new(cx),
             project_rail_drag: None,
+            tree_drag: None,
+            tree_skip_click: false,
+            tree_scroll: None,
             space_reorder: Default::default(),
             project_resize: None,
             classic_sidebar_tab,
@@ -1295,8 +1315,9 @@ impl Shell {
             menu_rename_host: session_groups::RenameHost::Rail,
             link_dialog: None,
             folder_dialog: None,
-            resume_dialog: None,
             resuming: HashSet::new(),
+            forking: HashSet::new(),
+            resume_lookup: None,
             action_dialog: None,
             onboarding: None,
             actions_anchor: AnchorSlot::default(),
@@ -1450,13 +1471,7 @@ impl Shell {
             viewport_height: 800.,
             exited_terminals: Vec::new(),
             code: Default::default(),
-            observations: vec![
-                git_observation,
-                git_changes,
-                resource_observation,
-                resource_stops,
-                classic_search_subscription,
-            ],
+            observations: vec![git_observation, git_changes, classic_search_subscription],
             generation: Arc::new(AtomicU64::new(0)),
             latest_state,
             render_passes: 0,
@@ -1716,6 +1731,7 @@ impl Shell {
             .push(cx.subscribe(&view, |this, _, transfer: &Transfer, cx| {
                 this.transfer_response(transfer.clone(), cx)
             }));
+        self.observe_fork(&view, id, cx);
         self.observations.push(cx.subscribe(
             &view,
             |this, view, event: &crate::conversation::MergeWorktree, cx| {
@@ -1749,6 +1765,7 @@ impl Shell {
         self.observe_orchestration(&view, id, cx);
         self.observe_session_folders(&view, id, cx);
         self.observe_connect_session(&view, id, cx);
+        self.observe_resume_session(&view, id, cx);
         self.sessions.insert(id, view);
         if !self.order.contains(&id) {
             self.order.push(id);
@@ -5182,7 +5199,7 @@ impl Shell {
         only_if_empty: bool,
         folder: Option<String>,
         in_selected_checkout: bool,
-        resume: Option<session_loading::Resume>,
+        resume: Option<socode_core::store::ProviderSession>,
         cx: &mut Context<Self>,
     ) {
         let store = self.store.clone();
@@ -5270,6 +5287,10 @@ impl Shell {
                         }
                         this.order.retain(|s| *s != id);
                         this.order.insert(0, id);
+                        if resumed.is_some() {
+                            // Asked for from a blank chat, it takes its place.
+                            this.replace_blank_pane(id, cx);
+                        }
                         this.activate_session(id, window, cx);
                     }
                     Err(error) => {
@@ -6477,9 +6498,6 @@ impl Shell {
                     format!("New in {}", project_name(path)).into(),
                     vec![
                         row("new-session", "New Session", "plus", &NewCodex).into(),
-                        MenuAction::new("resume-session", "Resume Session by ID\u{2026}")
-                            .icon("play")
-                            .into(),
                         row("new-terminal", "New Terminal", "terminal", &NewTerminal).into(),
                         row("new-browser", "New Browser", "globe", &NewBrowser).into(),
                     ],
@@ -6712,7 +6730,6 @@ impl Shell {
                 }
                 match action {
                     "new-session" => self.new_chat_from_rail(&path, window, cx),
-                    "resume-session" => self.open_resume_dialog(Some(path), window, cx),
                     "new-terminal" => self.new_terminal_in_project(&path, window, cx),
                     "new-browser" => self.new_browser_in_project(&path, window, cx),
                     _ => {}
@@ -8651,9 +8668,16 @@ impl Render for Shell {
                 },
             ))
             .capture_key_down(cx.listener(Self::tab_switcher_key))
-            .capture_key_down(
-                cx.listener(|this, _: &gpui::KeyDownEvent, _, _| this.shift_taps.reset()),
-            )
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                this.shift_taps.reset();
+                // Escape drops a tree drag wherever the focus is.
+                if event.keystroke.key == "escape"
+                    && this.tree_drag.as_ref().is_some_and(|d| d.active)
+                {
+                    this.cancel_tree_drag(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .capture_any_mouse_down(
                 cx.listener(|this, _: &MouseDownEvent, _, _| this.shift_taps.reset()),
             )
@@ -9031,10 +9055,6 @@ impl Render for Shell {
                     this.close_folder_dialog(window, cx);
                     return;
                 }
-                if this.resume_dialog.is_some() {
-                    this.close_resume_dialog(window, cx);
-                    return;
-                }
                 if this.action_dialog.is_some() {
                     this.close_action_dialog(window, cx);
                     return;
@@ -9088,6 +9108,7 @@ impl Render for Shell {
                 this.close_menu(cx);
                 this.strips.drag = None;
                 this.folder_drag = None;
+                this.cancel_tree_drag(cx);
                 this.cancel_pane_drag(cx);
                 this.pane_sash = None;
                 this.invalidate_chrome(cx);
@@ -9188,6 +9209,7 @@ impl Render for Shell {
                 this.move_pane_drag(event, cx);
                 this.move_folder_drag(event, cx);
                 this.move_project_rail_drag(event, cx);
+                this.move_tree_drag(event, cx);
                 this.move_space_drag(event, window, cx);
                 this.move_classic_sidebar_tab(event, cx);
                 this.drag_sash(event, cx);
@@ -9220,6 +9242,7 @@ impl Render for Shell {
                     this.finish_pane_drag(window, cx);
                     this.finish_folder_drag(cx);
                     this.finish_project_rail_drag(cx);
+                    this.finish_tree_drag(window, cx);
                     this.finish_space_drag(cx);
                     this.end_classic_sidebar_tab(cx);
                     if let Some(m) = this.monos.clone() {
@@ -9233,6 +9256,7 @@ impl Render for Shell {
             .children(self.layout_body(sidebar_width, right_shown, right_width, full, window, cx))
             .children(self.peek_watch(window, cx))
             .child(self.notices_overlay(cx))
+            .children(self.tree_drag_ghost())
             .children(self.code_overlays(cx))
             // In Browser mode the menu draws in the child window.
             .children(
@@ -9253,11 +9277,9 @@ impl Render for Shell {
             }))
             .children(self.link_modal(window, cx))
             .children(self.folder_modal(window, cx))
-            .children(self.resume_modal(window, cx))
             .children(self.action_modal(window, cx))
             // The onboarding floats over the app it sets up.
             .children(self.onboarding_modal(window))
-            .children(self.resource_modal(window, cx))
             .children(self.everywhere_modal(window, cx))
             .children(self.palette_modal(window, cx))
             .children(self.tab_switcher_layer(cx))
@@ -9486,34 +9508,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn high_usage_chip_opens_running_work_and_escape_closes_it(cx: &mut TestAppContext) {
+    fn the_memory_item_sits_in_the_footer_and_opens_its_panel(cx: &mut TestAppContext) {
         let (window, _, _) = window(cx);
-        cx.update(crate::popover::bind);
+        cx.update(|cx| {
+            crate::popover::bind(cx);
+            crate::memory_panel::bind(cx);
+        });
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        assert!(visual.debug_bounds("resource-pressure-chip").is_none());
-        window
-            .update(visual, |shell, _, cx| {
-                shell
-                    .resources
-                    .update(cx, |monitor, cx| monitor.saturate(cx));
-            })
-            .unwrap();
-        visual.run_until_parked();
-        let chip = visual.debug_bounds("resource-pressure-chip").unwrap();
+        let item = visual.debug_bounds("footer-memory").unwrap();
         let viewport = window.update(visual, |_, w, _| w.viewport_size()).unwrap();
         assert!(
-            viewport.height - chip.bottom() < px(10.),
-            "the chip sits in the footer"
+            viewport.height - item.bottom() < px(10.),
+            "the item sits in the footer"
         );
-        visual.simulate_click(chip.center(), Default::default());
+        visual.simulate_click(item.center(), Default::default());
         visual.run_until_parked();
-        let dialog = visual.debug_bounds("resource-dialog").unwrap();
-        assert_eq!(dialog.size.width, px(418.));
+        let panel = visual.debug_bounds("memory-panel").unwrap();
+        assert!(
+            panel.bottom() <= item.top(),
+            "the panel opens above the item"
+        );
         visual.simulate_keystrokes("escape");
         visual.run_until_parked();
-        assert!(visual.debug_bounds("resource-dialog").is_none());
-        assert!(visual.debug_bounds("resource-pressure-chip").is_some());
+        assert!(visual.debug_bounds("memory-panel").is_none());
+        assert!(visual.debug_bounds("footer-memory").is_some());
     }
     #[gpui::test]
     fn usage_footer_follows_active_tabs_and_provider_changes(cx: &mut TestAppContext) {
