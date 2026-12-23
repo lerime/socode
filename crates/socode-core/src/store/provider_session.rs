@@ -88,6 +88,15 @@ fn find_claude(account: &Profile, id: &str, folders: &[&str]) -> SessionPlace {
     }
 }
 
+/// The file of the Claude Code session `id` for a chat whose turns run in
+/// `folder`; `None` when that folder's Claude Code has no such session.
+pub(super) fn claude_session_file(account: &Profile, id: &str, folder: &str) -> Option<PathBuf> {
+    match find_claude(account, id, &[folder]) {
+        SessionPlace::Folder(_, session) => Some(session.file),
+        _ => None,
+    }
+}
+
 fn find_codex(account: &Profile, id: &str, folders: &[&str]) -> SessionPlace {
     let Some((file, archived)) = account.codex_session_file(id) else {
         return SessionPlace::Missing;

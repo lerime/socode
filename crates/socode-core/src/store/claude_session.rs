@@ -23,7 +23,7 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    io::BufRead,
+    io::{BufRead, Seek},
     path::{Path, PathBuf},
 };
 
@@ -40,23 +40,55 @@ pub struct SessionHistory {
     pub rows: Vec<Row>,
     /// The name the provider gave the session, when it has one.
     pub title: Option<String>,
+    /// How much of a Claude Code file was read, in bytes: to its end, less a
+    /// last line that is still being written.
+    pub end: u64,
+    /// Whether Claude Code's lines held messages, shown or not.
+    pub messages: bool,
 }
 
 /// The conversation of the session file at `path`; `None` when the file
 /// cannot be opened. A file that stops being readable part way gives what
 /// came before.
 pub fn read_claude_session(path: &Path) -> Option<SessionHistory> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let mut history = History::default();
+    read_claude_session_after(path, 0, 0)
+}
+
+/// The conversation from the byte `from` on, without the messages sent at
+/// `after` or before (epoch milliseconds; 0 for all).
+pub(super) fn read_claude_session_after(
+    path: &Path,
+    from: u64,
+    after: u64,
+) -> Option<SessionHistory> {
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(std::io::SeekFrom::Start(from)).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut history = History {
+        after,
+        ..Default::default()
+    };
+    let mut end = from;
     let mut line = Vec::new();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
-            Ok(_) => history.line(&line),
+            Ok(read) => {
+                let whole = line.ends_with(b"\n")
+                    || serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_ok();
+                if !whole {
+                    break;
+                }
+                history.line(&line);
+                end += read as u64;
+            }
         }
     }
-    Some(history.finish())
+    Some(SessionHistory {
+        end,
+        ..history.finish()
+    })
 }
 
 /// Where a session's files are, seen from the folders a chat could resume
@@ -231,6 +263,8 @@ pub(super) struct History {
     transcript: Transcript,
     /// The most rows to keep (`MAX_ROWS`).
     cap: usize,
+    /// Messages sent at this time or before are left out (`0`: none are).
+    after: u64,
     /// How many rows were left out at the start so far.
     dropped: usize,
     /// Every tool call seen, by call id, with its row counted from the
@@ -254,6 +288,7 @@ impl Default for History {
         Self {
             transcript: Transcript::default(),
             cap: MAX_ROWS,
+            after: 0,
             dropped: 0,
             calls: HashMap::new(),
             custom_title: None,
@@ -280,7 +315,14 @@ impl History {
                 self.folders.push(cwd.to_owned());
             }
         }
-        match line["type"].as_str().unwrap_or("") {
+        let kind = line["type"].as_str().unwrap_or("");
+        if self.after > 0
+            && matches!(kind, "user" | "assistant")
+            && millis(&line["timestamp"]).is_none_or(|at| at <= self.after)
+        {
+            return;
+        }
+        match kind {
             "custom-title" => {
                 self.custom_title = name(&line["customTitle"]).or(self.custom_title.take())
             }
@@ -450,6 +492,8 @@ impl History {
         SessionHistory {
             rows: self.transcript.rows,
             title: self.custom_title.or(self.ai_title),
+            end: 0,
+            messages: self.own_lines,
         }
     }
 }
