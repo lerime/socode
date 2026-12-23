@@ -9,8 +9,8 @@
 //! `brain/<id>/`. Both formats are the providers' own and change without
 //! notice: a line that is not understood is left out and never an error.
 use super::claude_import::{millis, result_text};
-use super::claude_session::{History, SessionHistory};
-use super::{place_claude_session, read_claude_session, ClaudeSessionPlace};
+use super::claude_session::{read_settled_claude_session, History, SessionHistory};
+use super::{place_claude_session, ClaudeSessionPlace};
 use crate::{accounts::Profile, provider::Kind};
 use serde_json::Value;
 use std::{
@@ -65,7 +65,7 @@ pub fn find_provider_session(
 /// The earlier turns of `session`; `None` when its file cannot be opened.
 pub fn read_provider_session(session: &ProviderSession) -> Option<SessionHistory> {
     match session.kind {
-        Kind::Claude => read_claude_session(&session.file),
+        Kind::Claude => read_settled_claude_session(&session.file, 0, 0),
         Kind::Codex => read_codex(&session.file, &session.id),
         Kind::Antigravity => read_antigravity(&session.file, &session.id),
         _ => None,

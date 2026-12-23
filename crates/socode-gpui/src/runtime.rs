@@ -344,7 +344,7 @@ fn run_turn_using(
         if settings.remote_turn == socode_core::agent::RemoteTurn::default()
             && let Some(chat) = catch_up::claude_chat(&summary, &settings, &store)
         {
-            let missing = catch_up::catch_up(&chat, &store, view_start);
+            let missing = catch_up::catch_up(&chat, &store, view_start, true);
             transcript.rows.extend(missing);
             // Without it the turn still runs.
             let _ = locked(&store)?.claude_turn_started(summary.id);

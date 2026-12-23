@@ -1667,6 +1667,7 @@ impl Shell {
                         v.catch_up(cx);
                     }
                 }
+                v.follow_session(shown.contains(&id), cx);
                 v.transcript
                     .update(cx, |t, cx| t.visible(shown.contains(&id), cx))
             });

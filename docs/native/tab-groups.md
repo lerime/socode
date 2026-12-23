@@ -100,12 +100,14 @@ session marks with their working animation, `tab_label`).
   blank one it was asked for from.
 - A Claude Code session can go on outside the app (Claude's desktop app, a
   terminal) while a chat continues it. What was said there is added at the
-  chat's end when the chat is opened, when the window comes back to the front
-  and before each message of the chat is sent (`conversation/catch_up.rs`,
+  chat's end when the chat is opened, within seconds while it is on screen,
+  when the window comes back to the front and before each message of the chat
+  is sent (`conversation/catch_up.rs`,
   `runtime.rs`), and the agent process kept warm for the chat is stopped, so
   the next answer knows of it ([warm agents](warm-agents.md)). A mark per chat
   says how much of the session's file it has
   (`store/claude_catch_up.rs`): the app's own turns are in that file too.
+  A tool call that still runs elsewhere shows once it has its result.
   Nothing tells turns apart that are made elsewhere while the chat itself
   answers: those are not shown. A chat from before there were marks gets what
   is newer than its last change. Chats under Remote Control, and sessions of

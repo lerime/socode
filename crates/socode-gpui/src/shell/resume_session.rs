@@ -590,6 +590,35 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(shown(cx).last().unwrap(), "While it was put away");
         assert_eq!(shown(cx).len(), 5);
+
+        // On screen it needs nothing from the user.
+        let wait = |cx: &mut TestAppContext| {
+            for _ in 0..3 {
+                cx.executor()
+                    .advance_clock(std::time::Duration::from_secs(2));
+                cx.run_until_parked();
+            }
+        };
+        wait(cx);
+        elsewhere("While looking at it");
+        wait(cx);
+        assert_eq!(shown(cx).last().unwrap(), "While looking at it");
+        busy(true, cx);
+        elsewhere("While it answers");
+        wait(cx);
+        assert_eq!(shown(cx).len(), 6);
+        busy(false, cx);
+        wait(cx);
+        assert_eq!(shown(cx).len(), 7);
+        window
+            .update(cx, |shell, _, cx| {
+                let chat = shell.sessions[&shell.workspace.active.unwrap()].clone();
+                chat.update(cx, |chat, cx| chat.follow_session(false, cx));
+            })
+            .unwrap();
+        elsewhere("While it is hidden");
+        wait(cx);
+        assert_eq!(shown(cx).len(), 7, "a hidden chat is not followed");
         let _ = std::fs::remove_dir_all(claude);
     }
 

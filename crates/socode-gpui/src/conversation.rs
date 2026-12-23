@@ -201,6 +201,8 @@ pub(crate) struct Conversation {
     loading: bool,
     /// Looks for turns said elsewhere (`catch_up.rs`).
     catching_up: Option<gpui::Task<()>>,
+    /// Watches for them while the chat is on screen.
+    following: Option<gpui::Task<()>>,
     pub(crate) busy: bool,
     /// The UI is idle; serialize the next launch behind the worker's last save.
     stopping: bool,
@@ -686,6 +688,7 @@ impl Conversation {
             loaded: false,
             history_unloaded: false,
             catching_up: None,
+            following: None,
             history_actions: Default::default(),
             pending_search: None,
             loading: false,
@@ -795,7 +798,7 @@ impl Conversation {
                 let settings = settings.clone().ok().flatten().unwrap_or_default();
                 if !mono && let Some(chat) = catch_up::claude_chat(&summary, &settings, &store) {
                     let shown = history.rows.len();
-                    (history.rows).extend(catch_up::catch_up(&chat, &store, shown));
+                    (history.rows).extend(catch_up::catch_up(&chat, &store, shown, false));
                 }
                 history
             });

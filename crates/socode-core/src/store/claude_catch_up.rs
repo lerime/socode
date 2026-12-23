@@ -5,10 +5,12 @@
 //! included. A mark per chat says how far into that file the chat is: what
 //! comes after it was said elsewhere and is added at the chat's end. Rows a
 //! chat already has are never changed.
-use super::{claude_session::read_claude_session_after, provider_session::claude_session_file};
+use super::claude_session::{read_claude_session_after, read_settled_claude_session};
+use super::provider_session::claude_session_file;
 use super::{ProviderSession, Store};
 use crate::{accounts::Profile, transcript::Row};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// How much of a session's file a chat shows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +45,7 @@ pub struct Unseen {
 }
 
 /// A chat and the Claude Code session it continues.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaudeChat {
     pub id: i64,
     pub session: String,
@@ -63,11 +65,20 @@ pub struct ClaudePlace {
 }
 
 impl ClaudeChat {
+    /// The session's file, for a chat whose folder has it. It reads folders.
+    pub fn file(&self) -> Option<PathBuf> {
+        claude_session_file(&self.account, &self.session, &self.folder)
+    }
+
     /// The turns the chat does not have; `None` when there are none. It finds
     /// and reads a file that can be large: off the UI thread and without the
     /// store.
-    pub fn unseen(&self, place: ClaudePlace) -> Option<Unseen> {
-        let file = claude_session_file(&self.account, &self.session, &self.folder)?;
+    ///
+    /// A tool call that still runs elsewhere, and what follows it, comes once
+    /// it has its result; with `unsettled` it comes as it is, for a turn that
+    /// starts in the chat now.
+    pub fn unseen(&self, place: ClaudePlace, unsettled: bool) -> Option<Unseen> {
+        let file = self.file()?;
         let length = std::fs::metadata(&file).ok()?.len();
         let (from, after) = match &place.mark {
             // The chat went on to another session, or the file was written
@@ -87,7 +98,14 @@ impl ClaudeChat {
         if from == length {
             return None;
         }
-        let read = read_claude_session_after(&file, from, after)?;
+        let read = if unsettled {
+            read_claude_session_after(&file, from, after)?
+        } else {
+            read_settled_claude_session(&file, from, after)?
+        };
+        if read.end == from {
+            return None;
+        }
         Some(Unseen {
             to: Mark {
                 session: self.session.clone(),
@@ -121,7 +139,8 @@ impl ClaudeChat {
     /// during it counts as shown too, since nothing tells the two apart.
     /// Off the UI thread and without the store, as `unseen`.
     pub fn caught_up(&self) -> CaughtUp {
-        let length = claude_session_file(&self.account, &self.session, &self.folder)
+        let length = self
+            .file()
             .and_then(|file| std::fs::metadata(file).ok())
             .map_or(0, |file| file.len());
         CaughtUp(self.level(None, length).to)
@@ -204,7 +223,7 @@ mod tests {
     use super::*;
     use crate::provider::Kind;
     use serde_json::json;
-    use std::{io::Write, path::PathBuf};
+    use std::io::Write;
 
     const ID: &str = "123e4567-e89b-42d3-a456-426614174000";
 
@@ -269,7 +288,7 @@ mod tests {
         fn catch_up(&mut self) -> bool {
             let shown = self.shown().len();
             let place = self.store.claude_place(self.chat.id).unwrap();
-            let Some(unseen) = self.chat.unseen(place) else {
+            let Some(unseen) = self.chat.unseen(place, false) else {
                 return false;
             };
             assert!(self.store.add_unseen(self.chat.id, shown, &unseen).unwrap());
@@ -330,6 +349,70 @@ mod tests {
         assert!(f.catch_up());
         assert_eq!(f.shown(), ["First", "Second", "Answer"]);
         assert!(!f.catch_up());
+    }
+
+    #[test]
+    fn a_tool_call_comes_with_its_result() {
+        let line = |kind: &str, block: serde_json::Value| {
+            let line = json!({"type": kind, "timestamp": "2025-03-04T11:00:00Z",
+                "message": {"role": kind, "content": [block]}});
+            format!("{line}\n")
+        };
+        let call = |id: &str| {
+            line(
+                "assistant",
+                json!({"type": "tool_use", "id": id, "name": "Bash", "input": {}}),
+            )
+        };
+        let result = |id: &str| {
+            line(
+                "user",
+                json!({"type": "tool_result", "tool_use_id": id, "content": format!("out {id}")}),
+            )
+        };
+        let mut f = fixture();
+        f.append(&said("user", "First", "2025-03-04T10:00:00Z"));
+        f.append(&call("a"));
+        f.resume();
+        assert_eq!(f.shown(), ["First"], "the call runs while it is resumed");
+        f.append(&result("a"));
+        f.append(&said("assistant", "Next", "2025-03-04T11:00:00Z"));
+        f.append(&call("b"));
+        f.append(&call("c"));
+        f.append(&result("c"));
+        assert!(f.catch_up());
+        let shown = f.shown();
+        assert_eq!(shown.len(), 3);
+        assert!(shown[1].contains("out a"));
+        assert_eq!(shown[2], "Next");
+        assert!(!f.catch_up(), "one of two still runs");
+        f.append(&result("b"));
+        assert!(f.catch_up());
+        let shown = f.shown();
+        assert_eq!(shown.len(), 5);
+        assert!(shown[3].contains("out b") && shown[4].contains("out c"));
+
+        // Of two made together the first one ends first.
+        f.append(&call("e"));
+        f.append(&call("g"));
+        f.append(&result("e"));
+        assert!(!f.catch_up(), "its result comes after the other call");
+        f.append(&result("g"));
+        assert!(f.catch_up());
+        let shown = f.shown();
+        assert_eq!(shown.len(), 7);
+        assert!(shown[5].contains("out e") && shown[6].contains("out g"));
+
+        // One that was cut short is not waited for after the next prompt,
+        // nor by a turn of the app.
+        f.append(&call("d"));
+        assert!(!f.catch_up());
+        let place = f.store.claude_place(f.chat.id).unwrap();
+        assert_eq!(f.chat.unseen(place, true).unwrap().rows.len(), 1);
+        f.append(&said("user", "Go on", "2025-03-04T11:00:00Z"));
+        assert!(f.catch_up());
+        assert_eq!(f.shown().len(), 9);
+        assert_eq!(f.shown()[8], "Go on");
     }
 
     #[test]
@@ -411,7 +494,7 @@ mod tests {
         f.resume();
         f.append(&said("user", "Second", "2025-03-04T11:00:00Z"));
         let place = f.store.claude_place(f.chat.id).unwrap();
-        let unseen = f.chat.unseen(place).unwrap();
+        let unseen = f.chat.unseen(place, false).unwrap();
         f.end_turn();
         assert!(!f.store.add_unseen(f.chat.id, 1, &unseen).unwrap());
         assert_eq!(f.shown(), ["First"]);
