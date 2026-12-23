@@ -213,7 +213,7 @@ trusted connection, "Fill as …" while a sign-in field has the focus
 A page in Developer Mode has SOCode's developer bar over it instead.
 
 The puzzle button at the field's end (`browser/extensions_menu.rs`) shows at
-all times while a page is open: its menu lists the enabled extensions. A
+all times while a tab is open: its menu lists the enabled extensions. A
 press on one opens its popup, the pin beside it shows or hides its button in
 the row under the field, and **Manage Extensions** opens Settings → Browser
 at the installed ones. Extensions are pinned until unpinned

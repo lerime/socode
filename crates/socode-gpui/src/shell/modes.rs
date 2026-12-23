@@ -2555,8 +2555,9 @@ mod tests {
             .unwrap();
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
-        // Nothing to run them in on an empty new tab.
-        assert!(visual.debug_bounds("browser-extensions").is_none());
+        // On an empty new tab too.
+        assert!(visual.debug_bounds("browser-extensions").is_some());
+        assert!(visual.debug_bounds("browse-pinned-extensions").is_some());
         window
             .update(visual, |shell, window, cx| {
                 shell.browse_new_tab(Some("https://own.test/".into()), None, true, window, cx);

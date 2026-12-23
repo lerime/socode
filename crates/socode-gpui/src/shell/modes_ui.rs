@@ -586,7 +586,7 @@ impl Shell {
         }
     }
 
-    /// The pinned extensions' buttons, under the address field, while a page
+    /// The pinned extensions' buttons, under the address field, while a tab
     /// is open.
     fn browse_pinned_extensions(&self, cx: &App) -> Option<AnyElement> {
         let (page, _) = self.browser_pages.get(&self.workspace.browse.active?)?;

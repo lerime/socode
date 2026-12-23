@@ -17,10 +17,10 @@ pub(super) struct ExtensionsMenu {
 }
 
 impl BrowserPage {
-    /// Extensions run in the page: not in an empty tab, nor in the throwaway
-    /// profiles of agents.
+    /// The page's profile runs extensions: the throwaway ones of agents do
+    /// not. An empty tab shows them too, so a new extension is seen at once.
     fn runs_extensions(&self) -> bool {
-        !self.url.is_empty() && extensions::profile_key(&self.profile()).is_some()
+        extensions::profile_key(&self.profile()).is_some()
     }
 
     pub(super) fn extensions_menu_open(&self) -> bool {
