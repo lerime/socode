@@ -30,6 +30,8 @@ pub(crate) fn bind(cx: &mut App) {
         KeyBinding::new("tab", Accept, Some("Completion")),
         KeyBinding::new("shift-tab", SwitchTab, Some("Completion")),
         KeyBinding::new("escape", Dismiss, Some("Completion")),
+        KeyBinding::new("tab", Accept, Some("Suggestion")),
+        KeyBinding::new("escape", Dismiss, Some("Suggestion")),
     ]);
 }
 pub(crate) struct ModePicked(pub &'static str);
@@ -1716,13 +1718,20 @@ impl Render for Completion {
         if std::mem::take(&mut self.refocus_input) {
             window.focus(&self.input.focus_handle(cx), cx);
         }
-        let open = self.token.is_some() && self.input.focus_handle(cx).is_focused(window);
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        let open = self.token.is_some() && focused;
+        // Tab moves the focus as everywhere else unless there is one to take.
+        let suggested = focused && self.input.read(cx).suggestion().is_some();
         let mut root = div()
             .debug_selector(|| "composer-text-field".into())
             .relative()
             .w_full()
             .child(self.anchor.layout_probe())
-            .key_context(if open { "Completion" } else { "" })
+            .key_context(match (open, suggested) {
+                (true, _) => "Completion",
+                (_, true) => "Suggestion",
+                _ => "",
+            })
             .capture_action(cx.listener(|this, _: &input::Up, _, cx| {
                 if this.token.is_some() && !this.input.read(cx).is_composing() {
                     this.step(-1, cx);
@@ -1746,11 +1755,24 @@ impl Render for Completion {
                 }
             }))
             .on_action(cx.listener(|this, _: &Accept, window, cx| {
-                this.pick(this.active, window, cx);
+                if this.token.is_some() {
+                    this.pick(this.active, window, cx);
+                } else {
+                    this.input.update(cx, |input, cx| {
+                        if let Some(text) = input.suggestion().map(str::to_owned) {
+                            input.replace_completion(0..0, &text, window, cx);
+                        }
+                    });
+                }
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
-                this.dismiss(cx);
+                if this.token.is_some() {
+                    this.dismiss(cx);
+                } else {
+                    this.input
+                        .update(cx, |input, cx| input.set_suggestion(None, cx));
+                }
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|this, _: &SwitchTab, _, cx| {
@@ -2560,6 +2582,47 @@ mod tests {
                 assert_eq!(labels, ["claude.ai Notion"]);
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn tab_takes_the_suggested_prompt_and_escape_hides_it(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let suggest = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |v, _, cx| {
+                    v.input.update(cx, |i, cx| {
+                        i.set_text(String::new(), cx);
+                        i.set_suggestion(Some("run the\ntests".into()), cx)
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let state = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |v, _, cx| {
+                    let input = v.input.read(cx);
+                    (
+                        input.content.to_string(),
+                        input.suggestion().map(str::to_owned),
+                    )
+                })
+                .unwrap()
+        };
+        suggest(cx);
+        cx.simulate_keystrokes(window.into(), "tab");
+        assert_eq!(state(cx), ("run the\ntests".into(), None));
+
+        suggest(cx);
+        cx.simulate_keystrokes(window.into(), "escape");
+        assert_eq!(state(cx), (String::new(), None));
+
+        // A menu's Tab stays the menu's, and a message being written hides it.
+        suggest(cx);
+        cx.simulate_input(window.into(), "/pl");
+        cx.run_until_parked();
+        assert_eq!(state(cx), ("/pl".into(), None));
+        cx.simulate_keystrokes(window.into(), "tab");
+        assert!(!state(cx).0.contains("tests"));
     }
     #[gpui::test]
     fn ime_composition_does_not_open_a_picker_or_send(cx: &mut TestAppContext) {

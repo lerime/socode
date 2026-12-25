@@ -16,8 +16,9 @@ pub struct RemoteSession {
     pub id: String,
 }
 
-/// What happens to a conversation's Remote Control. It is told apart from a
-/// turn's events: most of it happens while no turn of the app's own runs.
+/// What happens to a conversation's Remote Control, and what else its parked
+/// process says. It is told apart from a turn's events: most of it happens
+/// while no turn of the app's own runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteEvent {
     /// A process of the conversation opened its session.
@@ -31,6 +32,9 @@ pub enum RemoteEvent {
     Turn { owner: i64, prompt: Option<String> },
     /// The process that held the session is gone.
     Ended { owner: i64 },
+    /// Claude Code suggests what to write next, with or without Remote
+    /// Control.
+    Suggestion { owner: i64, text: String },
 }
 
 type Listener = Box<dyn Fn(RemoteEvent) + Send + Sync>;
@@ -162,6 +166,8 @@ pub(super) struct Backlog {
     /// A turn nobody here follows yet, and what its starter wrote.
     turn: Option<Option<String>>,
     announced: Option<Instant>,
+    /// The next prompt Claude Code suggests, until the app is told.
+    pub suggestion: Option<String>,
 }
 
 impl Backlog {
@@ -175,6 +181,12 @@ impl Backlog {
             }
             if let (Some(prompt @ None), Some(text)) = (&mut self.turn, prompt_text(&v)) {
                 *prompt = Some(text);
+            }
+            if v["type"] == "prompt_suggestion" {
+                self.suggestion = v["suggestion"]
+                    .as_str()
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
             }
             if trace() {
                 eprintln!(
@@ -345,6 +357,21 @@ mod tests {
         });
         protocol.claude_prompt_sent = true;
         protocol
+    }
+    #[test]
+    fn a_suggestion_waits_for_the_app_and_is_no_turn() {
+        let mut backlog = Backlog::default();
+        for text in ["run the tests", "  commit this \n"] {
+            backlog.push(
+                json!({"type":"prompt_suggestion","suggestion":text})
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+        assert_eq!(backlog.due(), None);
+        assert_eq!(backlog.suggestion.take().as_deref(), Some("commit this"));
+        backlog.push(br#"{"type":"prompt_suggestion","suggestion":" "}"#.to_vec());
+        assert_eq!(backlog.suggestion, None);
     }
     fn written(out: &[u8]) -> Vec<Value> {
         out.split(|b| *b == b'\n')

@@ -379,6 +379,8 @@ pub struct Input {
     max_chars: Option<usize>,
     centered: bool,
     placeholder: SharedString,
+    /// Text offered in place of the placeholder (`set_suggestion`).
+    suggestion: Option<String>,
     placeholder_alpha: Option<f32>,
     label: SharedString,
     font_size: f32,
@@ -445,6 +447,7 @@ impl Input {
             max_chars: None,
             centered: false,
             placeholder: "Ask, build, or describe a change…".into(),
+            suggestion: None,
             placeholder_alpha: None,
             label: "Message composer".into(),
             font_size: FONT_SIZE,
@@ -670,6 +673,19 @@ impl Input {
             self.placeholder = text;
             cx.notify();
         }
+    }
+    /// Offers `text` where the placeholder is. The field's owner writes it in.
+    pub(crate) fn set_suggestion(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        if self.suggestion != text {
+            self.suggestion = text;
+            cx.notify();
+        }
+    }
+    /// The suggestion on show: only an empty field has room for it.
+    pub(crate) fn suggestion(&self) -> Option<&str> {
+        self.suggestion
+            .as_deref()
+            .filter(|_| self.content.is_empty())
     }
     pub(crate) fn set_alternate_submit(&mut self, value: bool) {
         self.alternate_submit = value;

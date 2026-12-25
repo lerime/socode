@@ -682,6 +682,12 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "pretooluse settings.json block command notification",
     ),
     (
+        "prompt-suggestions",
+        Section::Providers,
+        "Suggest the next prompt",
+        "claude autocomplete tab completion placeholder usage limit",
+    ),
+    (
         "claude-chrome",
         Section::Providers,
         "Claude in Chrome",

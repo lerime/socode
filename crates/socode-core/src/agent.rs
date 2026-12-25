@@ -138,6 +138,9 @@ pub struct Settings {
     /// headless session does not take it from Claude's own default.
     #[serde(skip)]
     pub claude_chrome: bool,
+    /// Ask Claude Code to suggest the next prompt after a turn.
+    #[serde(skip)]
+    pub prompt_suggestions: bool,
     #[serde(skip)]
     pub environment: std::collections::HashMap<String, String>,
     #[serde(skip)]

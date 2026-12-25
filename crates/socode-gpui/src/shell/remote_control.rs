@@ -45,7 +45,8 @@ impl Shell {
             RemoteEvent::Opened { owner, .. }
             | RemoteEvent::Off { owner }
             | RemoteEvent::Failed { owner, .. }
-            | RemoteEvent::Ended { owner } => (*owner, false),
+            | RemoteEvent::Ended { owner }
+            | RemoteEvent::Suggestion { owner, .. } => (*owner, false),
             RemoteEvent::Turn { owner, .. } => (*owner, true),
         };
         // A turn started from the phone is followed even when its

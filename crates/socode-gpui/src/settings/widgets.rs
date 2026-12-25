@@ -379,6 +379,7 @@ impl SettingsView {
                     | "plugins-footer"
                     | "mask-emails"
                     | "claude-hooks"
+                    | "prompt-suggestions"
                     | "claude-chrome"
                     | "claude-entrypoint"
                     | "monos-enabled"

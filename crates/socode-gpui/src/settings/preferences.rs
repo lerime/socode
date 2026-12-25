@@ -140,6 +140,8 @@ pub(crate) struct Preferences {
     pub claude_hooks: bool,
     /// Start Claude Code with its Chrome integration.
     pub claude_chrome: bool,
+    /// The composer shows the next prompt Claude Code suggests.
+    pub prompt_suggestions: bool,
     /// Agents get the code tools: language servers, runs and the debugger.
     pub code_agents: bool,
     /// Every web link clicked in a reply or a terminal opens in a browser
@@ -326,6 +328,7 @@ impl Default for Preferences {
             idle_agent_minutes: socode_core::provider::DEFAULT_IDLE_MINUTES as u32,
             claude_hooks: true,
             claude_chrome: false,
+            prompt_suggestions: true,
             code_agents: true,
             browser_all_links: false,
             browser_link_routes: Vec::new(),
@@ -732,6 +735,10 @@ pub(crate) struct ModelChoice {
 
 impl gpui::Global for Preferences {}
 impl Preferences {
+    /// Claude Code suggests after its turn, so only a process kept past it can.
+    pub(crate) fn asks_for_suggestions(&self) -> bool {
+        self.prompt_suggestions && self.idle_agents > 0
+    }
     /// The background model picked in Settings, if any.
     pub(crate) fn background_text_model(&self) -> Option<(Kind, Option<String>)> {
         let choice = self.background_model.as_ref()?;

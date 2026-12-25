@@ -40,8 +40,8 @@ These still start a new process, because only a launch sets them: read-only
 access (it narrows the tools), full access (it allows bypassing
 permissions), going from no effort level to one or back (ultrathink counts
 as none: it only prefixes the prompt), always-on thinking, the
-[auto-compact size](context-window.md), hooks, Claude in Chrome, the account,
-the folder, and SOCode's tools for the conversation.
+[auto-compact size](context-window.md), hooks, Claude in Chrome, suggested
+prompts, the account, the folder, and SOCode's tools for the conversation.
 
 If Claude Code turns a change down or does not answer it within 4 seconds,
 the warm process is stopped and the turn starts a fresh one with the new
@@ -69,6 +69,20 @@ until SOCode quits.
 Before a turn in a Git folder a snapshot of the files is taken for the review
 of its changes. It starts from a copy of the checkout's index, so only changed
 and untracked files are read.
+
+## Suggested prompts
+
+Claude Code is asked, in its `initialize` request, to suggest what the person
+might write next (Settings → Providers → **Suggest the next prompt**, on by
+default). It sends the suggestion about two seconds after the turn, so only a
+process that stays warm can: nothing is asked for when no idle agents are
+kept. The idle pool reads it within a second and the conversation shows it
+where the message field's placeholder is. Tab writes it into the field
+without sending it, Escape hides it, and the next turn takes it back.
+
+Each suggestion is an extra request to the conversation's model that counts
+toward the usage limit, mostly read from the prompt cache. Claude Code makes
+none for very short conversations.
 
 ## Code
 

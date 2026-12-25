@@ -39,10 +39,20 @@ fn refuse(binary: &Path) {
 }
 
 /// Opens a new process's control channel and gives it its servers.
-pub(super) fn initialize(stdin: &mut impl Write, servers: Option<&Servers>) -> Result<(), String> {
+/// A Claude Code that does not know `promptSuggestions` ignores it, where an
+/// unknown flag would stop it.
+pub(super) fn initialize(
+    stdin: &mut impl Write,
+    servers: Option<&Servers>,
+    suggestions: bool,
+) -> Result<(), String> {
+    let mut request = json!({"subtype":"initialize"});
+    if suggestions {
+        request["promptSuggestions"] = true.into();
+    }
     write_json(
         &mut *stdin,
-        json!({"type":"control_request","request_id":"native-init","request":{"subtype":"initialize"}}),
+        json!({"type":"control_request","request_id":"native-init","request":request}),
     )?;
     let Some(servers) = servers else {
         return Ok(());
@@ -73,6 +83,17 @@ pub(super) fn accepted(v: &Value, binary: &Path) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn suggestions_are_asked_for_only_when_wanted() {
+        for wanted in [false, true] {
+            let mut out = Vec::new();
+            initialize(&mut out, None, wanted).unwrap();
+            let sent: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(sent["request"]["subtype"], "initialize");
+            assert_eq!(sent["request"]["promptSuggestions"] == true, wanted);
+        }
+    }
 
     /// Runs one turn in a stand-in for Claude Code with one of SOCode's own
     /// servers configured. Returns the command lines it was started with and

@@ -135,6 +135,9 @@ impl Conversation {
         settings.claude_chrome = cx
             .try_global::<crate::settings::Preferences>()
             .is_some_and(|preferences| preferences.claude_chrome);
+        settings.prompt_suggestions = cx
+            .try_global::<crate::settings::Preferences>()
+            .is_some_and(|preferences| preferences.asks_for_suggestions());
         settings.extra_instructions = self.extra_instructions(settings.access, cx);
         let cwd = self.execution_cwd().to_owned();
         let provider_id = self.summary.provider_id.clone();
@@ -143,6 +146,7 @@ impl Conversation {
         let cancel = self.cancel.clone();
         let mut context = self.context.unwrap_or_default();
         self.busy = true;
+        self.suggest_prompt(None, cx);
         self.submission_generation = self.submission_generation.wrapping_add(1);
         let generation = self.submission_generation;
         self.status = "Compacting context…".into();
