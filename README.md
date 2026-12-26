@@ -32,88 +32,46 @@ developed independently from it.
 **Your agents get the whole IDE, not just a terminal.** They work with the same
 editor, debugger, databases and browser as you, in one native window.
 
-### 11 agents, one window
-
-Claude Code, Codex, Cursor, Grok Build, OpenCode, Antigravity (Gemini), Pi, omp,
-fx, Hermes Agent and Devin.
-
-### Agents use the IDE too
-
-Built-in MCP for code, debugger, databases and browser.
-
-- They set breakpoints, query data and test pages.
-- You approve the risky steps and can take over the debugger.
-
-### Databases
-
-PostgreSQL, MongoDB, SQLite and Redis.
-
-- Edit rows, preview the changes, undo the last submit.
-- Query plans and tunnels.
-- Read-only by default.
-
-### Full Chromium browser
-
-Shared with your agents.
-
-- Send any element on a page to an agent.
-- Separate work and personal users.
-- Passwords, passkeys and Chrome extensions.
-
-### Integrations
-
-GitHub, GitLab, Azure DevOps, Linear, Jira and monday.com in one inbox.
-
-- Read, comment on and review pull requests, issues and tickets.
-- Hand any of them to an agent, or let it fix failing checks.
-
-### Sprints and kanban
-
-Your team's sprint and your own tasks, beside the code.
-
-- Sprint board for monday.com, Linear, GitHub Projects and Jira.
-- Start a card to get a branch, a worktree and a chat.
-- Agents read the sprint and update cards with your approval.
-- A personal kanban with time estimates.
-
-### Plugin network
-
-Official and community plugins, installed from the app.
-
-- Themes, editors, panels and agent tools.
-- See what a plugin can access before you install it.
-- Build your own, or ask an agent to.
-
-### API client
-
-Postman collections, stored in your repo.
-
-- Environments, and scripts before and after a request.
-- Paste a cURL, or copy one out.
-
-### And more
-
-| | |
+| Feature | What you get |
 | --- | --- |
+| **Multiple agents** | 11 agents: Claude Code, Codex, Cursor, Grok Build, OpenCode, Antigravity (Gemini), Pi, omp, fx, Hermes Agent and Devin |
+| **Built-in MCP** | Agents set breakpoints, query data and test pages; you approve the risky steps |
+| **Database client** | PostgreSQL, MongoDB, SQLite and Redis, with row editing, query plans and tunnels |
+| **Chromium browser** | Shared with your agents, with separate users, passwords, passkeys and Chrome extensions |
+| **Git worktrees** | A separate branch and folder for each task |
+| **Multiple projects** | Splits, tabs and separate windows |
+| **Integrations** | GitHub, GitLab, Azure DevOps, Linear, Jira and monday.com in one inbox |
+| **Sprint board and kanban** | Turn a monday.com, Linear, GitHub Projects or Jira card into a branch and a chat |
+| **Plugins** | Official and community themes, editors, panels and agent tools, or build your own |
 | **Debugger** | Python, Go and Node.js |
-| **Truly native** | Rust + GPUI, with a native code editor |
-| **Many projects at once** | Splits, tabs and separate windows |
-| **Parallel work** | A Git worktree for each task |
-| **Sessions** | Resume from the terminal, fork any reply, undo any turn |
-| **Remote Control** | Continue a Claude Code conversation from your phone with `/rc` |
 | **Git** | Commit, review, history and 3-way merge |
+| **Native app** | Rust + GPUI, with a native code editor |
 | **Mobile Emulator** | iOS and Android beside your code |
-| **Monos** | Agents that work across projects, keep a memory and run on a schedule |
+| **Orchestrator** | One agent plans the work and starts other agents to do it |
+| **Automations** | Start an agent on a schedule, or when a pull request or issue opens |
+| **Monos** | Named agents with a memory that work across your projects |
+| **Sessions** | Resume from the terminal, fork any reply, undo any turn |
+| **API client** | Postman collections in your repo, with environments, scripts and cURL |
+| **Search everywhere** | Files, text, symbols, chats and actions, with replace across a project |
+| **Terminal** | Your login shell in a tab, a split or the dock |
+| **Actions menu** | Run scripts, servers and tests, one at a time or as a group |
+| **Accounts and usage** | Several accounts per agent, with their usage limits in the footer |
+| **Memory panel** | See what each project uses and free what sits idle |
+| **Quick Composer** | Send a task to an agent from any app with `⌘⇧Space` |
+| **Notes** | Markdown notes per project that agents can read and write |
+| **Page watches** | Check a web page on a schedule and hear about it when it changes |
+| **Notifications** | Know when an agent finishes or needs you |
+| **Keep awake** | Your Mac stays awake while an agent works |
+| **Themes** | Workspace themes, accent colors and a look for each project |
+
+**And much more.** See [all features](https://socode.dev/#features) and the
+[documentation](https://socode.dev/docs).
 
 ## Install
 
 [Download the latest release](https://socode.dev/download) (Apple Silicon,
 macOS 14 or later), open the `.dmg` and drag SOCode into Applications. It
 updates itself after that.
-
-SOCode counts its users with a random install ID, the app and macOS versions
-and the processor type; nothing about your projects, files or prompts. You can
-turn it off in Settings ([what is sent](docs/native/privacy.md)).
 
 ## Build
 
