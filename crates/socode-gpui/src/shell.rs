@@ -73,6 +73,7 @@ mod modes_ui;
 mod mono_panes;
 pub(crate) mod monos;
 mod new_chat_choice;
+mod plugins_footer;
 pub(crate) use new_chat_choice::resolve as resolve_new_chat_choice;
 #[cfg(test)]
 mod new_chat_choice_tests;
@@ -95,6 +96,7 @@ mod project_rail_worktrees;
 mod project_removal;
 mod project_settings;
 mod project_sleep;
+mod prompt_links;
 mod quick_composer;
 mod rails;
 mod remote_control;
@@ -239,6 +241,7 @@ actions!(
         SwitchProject,
         OpenInbox,
         OpenNotes,
+        OpenPlugins,
         OpenSprintBoard,
         ToggleMySprint,
         RefreshSprint,
@@ -537,8 +540,12 @@ pub(crate) enum MenuTarget {
     Databases,
     /// The footer Keep computer awake button's modes.
     KeepAwake,
-    /// The footer harness updates chip's list of waiting updates.
+    /// The footer updates chip's list: SOCode, harnesses and plugins.
     HarnessUpdates,
+    /// The footer Plugins button's plugins and ways to the screen.
+    Plugins,
+    /// The same button's right-click menu.
+    PluginsButton,
     /// The tool window bar's icons, to add and take off.
     ToolBar,
     /// Connections found elsewhere, offered for import.
@@ -886,6 +893,8 @@ pub(crate) struct Shell {
     databases_anchor: AnchorSlot,
     keep_awake_anchor: AnchorSlot,
     harness_updates_anchor: AnchorSlot,
+    plugins_anchor: AnchorSlot,
+    plugin_updates: plugins_footer::PluginUpdates,
     db_footer: database_footer::DbFooter,
     /// Agents' database calls waiting on the user, the first one shown.
     db_asks: Vec<database_ask::PendingAsk>,
@@ -929,6 +938,7 @@ pub(crate) struct Shell {
     database: Option<Entity<crate::database::DatabaseView>>,
     api: Option<Entity<crate::api::ApiView>>,
     redis: Option<Entity<crate::redis_view::RedisView>>,
+    plugins: Option<Entity<crate::plugin_store::PluginsView>>,
     app_view_events: Vec<Subscription>,
     automation_state: automation_runs::State,
     settings: Option<Entity<crate::settings::SettingsView>>,
@@ -1352,6 +1362,8 @@ impl Shell {
             databases_anchor: AnchorSlot::default(),
             keep_awake_anchor: AnchorSlot::default(),
             harness_updates_anchor: AnchorSlot::default(),
+            plugins_anchor: AnchorSlot::default(),
+            plugin_updates: Default::default(),
             db_footer: Default::default(),
             db_asks: Vec::new(),
             db_ask_focus: None,
@@ -1385,6 +1397,7 @@ impl Shell {
             database: None,
             api: None,
             redis: None,
+            plugins: None,
             app_view_events: Vec::new(),
             automation_state: Default::default(),
             settings: None,
@@ -5476,9 +5489,11 @@ impl Shell {
                     Ok((summary, settings)) => {
                         let id = summary.id;
                         this.add(summary, cx);
-                        // "Ask a new agent" from Search Everywhere: its query
-                        // waits in the composer for Enter.
-                        if let Some(draft) = this.next_session_draft.take()
+                        // "Ask a new agent" from Search Everywhere, or a
+                        // prompt link: the text waits in the composer for
+                        // Enter. A blank chat being placed is not its chat.
+                        if !only_if_empty
+                            && let Some(draft) = this.next_session_draft.take()
                             && let Some(view) = this.sessions.get(&id)
                         {
                             let input = view.read(cx).input.clone();
@@ -6305,6 +6320,8 @@ impl Shell {
                                 | MenuTarget::DatabaseImport
                                 | MenuTarget::KeepAwake
                                 | MenuTarget::HarnessUpdates
+                                | MenuTarget::Plugins
+                                | MenuTarget::PluginsButton
                         ),
                         |p| {
                             p.side(Side::Top)
@@ -6484,6 +6501,18 @@ impl Shell {
                 "Harness updates".into(),
                 self.harness_updates_menu(cx),
                 320.,
+                MenuStyle::Explorer,
+            ),
+            MenuTarget::Plugins => (
+                "Plugins".into(),
+                self.plugins_menu(cx),
+                320.,
+                MenuStyle::Explorer,
+            ),
+            MenuTarget::PluginsButton => (
+                "Plugins button".into(),
+                Self::plugins_button_menu(),
+                300.,
                 MenuStyle::Explorer,
             ),
             MenuTarget::DatabaseImport => (
@@ -6909,7 +6938,9 @@ impl Shell {
             MenuTarget::Databases => self.run_databases_menu(action, window, cx),
             MenuTarget::KeepAwake => self.run_keep_awake_menu(action, cx),
             MenuTarget::ToolBar => self.run_tool_bar_menu(action, cx),
-            MenuTarget::HarnessUpdates => self.run_harness_updates_menu(action, cx),
+            MenuTarget::HarnessUpdates => self.run_harness_updates_menu(action, window, cx),
+            MenuTarget::Plugins => self.run_plugins_menu(action, window, cx),
+            MenuTarget::PluginsButton => self.run_plugins_button_menu(action, cx),
             MenuTarget::DatabaseImport => self.run_database_import_menu(action, window, cx),
             MenuTarget::GroupTab(id) => self.run_group_tab_menu(id, action, window, cx),
             MenuTarget::GroupAdd(visible) => self.run_group_add_menu(visible, action, window, cx),
@@ -8540,6 +8571,14 @@ impl Render for Shell {
                 }
             });
         }
+        // "Install in SOCode" on the website: the first window takes it.
+        if let Some(link) = crate::plugin_store::links::take(cx) {
+            let this = cx.entity();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |this, cx| this.follow_plugin_link(link, window, cx));
+            });
+        }
+        self.follow_prompt_link(window, cx);
         if self.mono_panes_unsettled(cx) {
             let this = cx.entity();
             window.defer(cx, move |window, cx| {
@@ -8591,6 +8630,7 @@ impl Render for Shell {
             crate::browser::passwords::init(self.browser_passwords_dir(), cx);
             crate::browser::extensions::init(self.browser_data_dir(), cx);
             self.start_database_footer(window, cx);
+            self.follow_plugin_updates(cx);
             self.perf_detach(window, cx);
             #[cfg(feature = "selftest")]
             self.start_code_selftest(window, cx);
@@ -9033,6 +9073,9 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &OpenInbox, window, cx| this.open_inbox(window, cx)))
             .on_action(cx.listener(|this, _: &OpenNotes, window, cx| this.open_notes(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenPlugins, window, cx| this.open_plugins(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenSprintBoard, window, cx| {
                 this.open_sprint_board(window, cx)
             }))

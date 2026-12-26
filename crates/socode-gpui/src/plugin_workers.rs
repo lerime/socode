@@ -17,6 +17,8 @@ use gpui::{App, ClipboardItem, Global, SharedString};
 use serde_json::{Value, json};
 use socode_core::plugin_hooks;
 use socode_core::plugin_host::{self, Granted, HostApi};
+use socode_core::plugin_scope;
+use socode_core::plugin_stats;
 use socode_core::plugin_worker::{self, Spec, Worker};
 use socode_core::plugins::socode_plugins::host_api::may_receive;
 use socode_core::plugins::socode_plugins::protocol::{ErrorCode, WireError};
@@ -60,6 +62,8 @@ enum Ask {
         update: Value,
     },
     Exited(String),
+    /// The plugin missed a hook's deadline.
+    Missed(String),
     /// A host method the UI side serves (`plugin_api`).
     Call(crate::plugin_api::Request),
     /// An event a worker sent (views, streams).
@@ -84,14 +88,38 @@ static CONTEXT: LazyLock<RwLock<Value>> = LazyLock::new(|| RwLock::new(json!({})
 pub(crate) fn set_context(project: &str, cx: &mut App) {
     let changed = match CONTEXT.write() {
         Ok(mut context) if context["project"].as_str() != Some(project) => {
+            let before = context["project"].as_str().unwrap_or_default().to_owned();
             *context = json!({ "project": project });
-            Some(context.clone())
+            Some((before, context.clone()))
         }
         _ => None,
     };
-    if let Some(context) = changed {
-        cx.defer(move |cx| emit("workspace.changed", context, cx));
+    if let Some((before, context)) = changed {
+        let project = project.to_owned();
+        cx.defer(move |cx| {
+            // Other plugins are off here: shortcuts, modes and panels follow.
+            if plugin_scope::off_at(&before) != plugin_scope::off_at(&project) {
+                crate::settings::reapply_keybindings(cx);
+                crate::plugin_views::surfaces::reconcile(cx);
+                cx.refresh_windows();
+            }
+            emit("workspace.changed", context, cx)
+        });
     }
+}
+
+/// The context as `key` may know it: no project while the plugin is off in
+/// the focused one.
+fn context_for(key: &str) -> Value {
+    match current_project() {
+        Some(project) if plugin_scope::is_off(key, &project) => json!({ "project": "" }),
+        _ => CONTEXT.read().map(|c| c.clone()).unwrap_or_default(),
+    }
+}
+
+/// The focused project, unless `key` is off in it.
+pub(crate) fn project_for(key: &str) -> Option<String> {
+    current_project().filter(|project| !plugin_scope::is_off(key, project))
 }
 
 /// The focused project's path, if one is open.
@@ -206,6 +234,9 @@ pub(crate) struct Workers {
     /// Being stopped on purpose: their exit is not a crash.
     stopping: HashSet<String>,
     crashes: HashMap<String, usize>,
+    /// Stopped by the user in the plugin monitor: only the user's own use
+    /// starts them again, not an event.
+    halted: HashSet<String>,
     /// Why a plugin's worker is not running, for its card.
     pub failures: HashMap<String, String>,
     statuses: HashMap<(String, String), Status>,
@@ -229,6 +260,10 @@ impl Global for Workers {}
 /// Starts the service: workers' asks reach the main thread from here on.
 pub(crate) fn init(data_dir: std::path::PathBuf, cx: &mut App) {
     let (asks, receive) = async_channel::unbounded();
+    let missed = asks.clone();
+    plugin_hooks::on_missed(move |key| {
+        let _ = missed.try_send(Ask::Missed(key.to_owned()));
+    });
     let host = Arc::new(HostApi::new(data_dir, Arc::new(AppSide { asks })));
     cx.set_global(Workers {
         host,
@@ -236,6 +271,7 @@ pub(crate) fn init(data_dir: std::path::PathBuf, cx: &mut App) {
         starting: HashMap::new(),
         stopping: HashSet::new(),
         crashes: HashMap::new(),
+        halted: HashSet::new(),
         failures: HashMap::new(),
         statuses: HashMap::new(),
         specs: HashMap::new(),
@@ -334,6 +370,12 @@ fn handle(ask: Ask, cx: &mut App) {
             crate::plugin_views::worker_stopped(&key, cx);
             exited(key, cx)
         }
+        Ask::Missed(key) => {
+            if plugin_stats::holds_things_up(&key, Instant::now()) {
+                let text = "It keeps answering too late, so SOCode waits for it before it goes on.";
+                crate::plugin_control::trouble(key, text.into(), cx);
+            }
+        }
         Ask::Event {
             key,
             event,
@@ -420,10 +462,11 @@ fn shown_statuses(cx: &App) -> Vec<(String, String, Status)> {
     let Some(workers) = cx.try_global::<Workers>() else {
         return Vec::new();
     };
+    let off = crate::plugins::off_here();
     let mut shown: Vec<(String, String, Status)> = workers
         .statuses
         .iter()
-        .filter(|(_, s)| !s.hidden && !s.text.is_empty())
+        .filter(|((key, _), s)| !s.hidden && !s.text.is_empty() && !off.contains(key))
         .map(|((key, id), s)| (key.clone(), id.clone(), s.clone()))
         .collect();
     shown.sort_by_cached_key(|(key, id, _)| (plugin_name(key, cx).to_lowercase(), id.clone()));
@@ -560,6 +603,9 @@ pub(crate) fn reconcile(specs: Vec<Spec>, cx: &mut App) {
             .granted_settings
             .insert(spec.key.clone(), granted.clone())
             .unwrap_or(Value::Null);
+        if changed {
+            workers.halted.remove(&spec.key);
+        }
         if changed && let Some(worker) = workers.running.remove(&spec.key) {
             workers.stopping.insert(spec.key.clone());
             std::thread::spawn(move || worker.stop());
@@ -567,12 +613,13 @@ pub(crate) fn reconcile(specs: Vec<Spec>, cx: &mut App) {
             // Settings changed elsewhere (the `plugin` command line).
             announce_settings(worker, &before, &granted);
         }
-        if is_resident(&spec) {
+        if is_resident(&spec) && !workers.halted.contains(&spec.key) {
             resident.push(spec.key.clone());
         }
         workers.specs.insert(spec.key.clone(), spec);
     }
     workers.specs.retain(|key, _| wanted.contains(key));
+    workers.halted.retain(|key| wanted.contains(key));
     workers
         .granted_settings
         .retain(|key, _| wanted.contains(key));
@@ -626,6 +673,10 @@ fn publish_hooks(cx: &App) {
     };
     let mut subscribers: HashMap<String, Vec<plugin_hooks::Subscriber>> = HashMap::new();
     for (key, spec) in &workers.specs {
+        // Stopped by the user: it guards nothing until it runs again.
+        if workers.halted.contains(key) {
+            continue;
+        }
         let Some(worker) = workers
             .running
             .get(key)
@@ -761,6 +812,7 @@ pub(crate) fn ensure(
             let started = result.is_ok();
             match &result {
                 Ok(worker) => {
+                    workers.halted.remove(&key);
                     workers.failures.remove(&key);
                     workers.failed_at.remove(&key);
                     workers.running.insert(key.clone(), worker.clone());
@@ -783,8 +835,7 @@ pub(crate) fn ensure(
             }
             // A subscriber hears where the user is first thing.
             if started {
-                let context = CONTEXT.read().map(|c| c.clone()).unwrap_or_default();
-                send_event(&key, "workspace.changed", context, cx);
+                send_event(&key, "workspace.changed", context_for(&key), cx);
             }
             for waiter in waiting {
                 waiter(result.clone(), cx);
@@ -807,14 +858,19 @@ fn exited(key: String, cx: &mut App) {
     let on_purpose = workers.stopping.remove(&key);
     // Stopped for its CPU or memory limit: its card says so, and events
     // do not start it again at once.
-    if let Some(reason) = socode_core::plugin_limits::take_stop_reason(&key) {
-        workers.failures.insert(key.clone(), reason);
+    let limit = socode_core::plugin_limits::take_stop_reason(&key);
+    if let Some(reason) = &limit {
+        workers.failures.insert(key.clone(), reason.clone());
         workers.failed_at.insert(key.clone(), Instant::now());
         cx.refresh_windows();
     }
     publish_hooks(cx);
     if on_purpose {
         return;
+    }
+    plugin_stats::crashed(&key, Instant::now());
+    if let Some(reason) = limit {
+        crate::plugin_control::trouble(key.clone(), reason, cx);
     }
     let workers = cx.global_mut::<Workers>();
     let resident = workers.specs.get(&key).is_some_and(is_resident);
@@ -829,12 +885,17 @@ fn exited(key: String, cx: &mut App) {
             key.clone(),
             "It kept stopping; turn it off and on to try again.".into(),
         );
-        cx.refresh_windows();
+        let text = "It kept stopping, so SOCode no longer starts it by itself.";
+        crate::plugin_control::trouble(key, text.into(), cx);
         return;
     };
     cx.spawn(async move |cx| {
         cx.background_executor().timer(wait).await;
-        cx.update(|cx| ensure(key, cx, |_, _| {}));
+        cx.update(|cx| {
+            if !cx.global::<Workers>().halted.contains(&key) {
+                ensure(key, cx, |_, _| {})
+            }
+        });
     })
     .detach();
 }
@@ -857,7 +918,7 @@ pub(crate) fn invoke_with(
 ) {
     touch(&key, cx);
     let key_for_message = key.clone();
-    let context = CONTEXT.read().map(|c| c.clone()).unwrap_or_default();
+    let context = context_for(&key);
     ensure(key.clone(), cx, move |worker, cx| {
         let worker = match worker {
             Ok(worker) => worker,
@@ -964,8 +1025,18 @@ fn document(doc: &DocumentInfo) -> Value {
 }
 
 /// Delivers `event` to every active plugin that subscribes to it and may
-/// receive it, starting stopped workers.
+/// receive it, starting stopped workers. Plugins that are off in the project
+/// the payload names do not hear of it.
 pub(crate) fn emit(event: &'static str, payload: Value, cx: &mut App) {
+    let place = plugin_scope::place(&payload).map(str::to_owned);
+    emit_at(event, payload, place.as_deref(), cx);
+}
+
+/// [`emit`] for an event whose payload does not say where it happened.
+pub(crate) fn emit_at(event: &'static str, payload: Value, place: Option<&str>, cx: &mut App) {
+    let off = place.map(plugin_scope::off_at).unwrap_or_default();
+    // They do learn that the user left the project they were in.
+    let moved = event == "workspace.changed";
     let Some(workers) = cx.try_global::<Workers>() else {
         return;
     };
@@ -973,10 +1044,15 @@ pub(crate) fn emit(event: &'static str, payload: Value, cx: &mut App) {
         .specs
         .values()
         .filter(|s| s.manifest.contributes.events.iter().any(|e| e.on == event))
+        .filter(|s| moved || !off.contains(&s.key))
         .map(|s| s.key.clone())
         .collect();
     for key in keys {
-        send_event(&key, event, payload.clone(), cx);
+        let payload = match moved {
+            true => context_for(&key),
+            false => payload.clone(),
+        };
+        send_event(&key, event, payload, cx);
     }
 }
 
@@ -1016,7 +1092,7 @@ pub(crate) fn send_event(key: &str, event: &'static str, payload: Value, cx: &mu
         .get(key)
         .is_some_and(|at| at.elapsed() < RETRY_AFTER_FAILURE);
     if !running {
-        if failed_lately {
+        if failed_lately || workers.halted.contains(key) {
             return;
         }
         // Starting a worker already tells it where the user is.
@@ -1112,7 +1188,7 @@ pub(crate) fn latest(key: &str, cx: &App) -> Option<(u64, Worker)> {
 }
 
 /// What a plugin's worker is doing, for `plugin dev watch`: `running`,
-/// `starting`, `errored` (with why), or `stopped`.
+/// `starting`, `halted` (by the user), `errored` (with why), or `stopped`.
 pub(crate) fn state(key: &str, cx: &App) -> (&'static str, Option<String>) {
     let Some(workers) = cx.try_global::<Workers>() else {
         return ("stopped", None);
@@ -1121,6 +1197,8 @@ pub(crate) fn state(key: &str, cx: &App) -> (&'static str, Option<String>) {
         ("running", None)
     } else if workers.starting.contains_key(key) {
         ("starting", None)
+    } else if workers.halted.contains(key) {
+        ("halted", None)
     } else if let Some(failure) = workers.failures.get(key) {
         ("errored", Some(failure.clone()))
     } else {
@@ -1146,6 +1224,24 @@ pub(crate) fn refuses_event(key: &str, event: &str, cx: &App) -> Option<String> 
         return Some(format!("{key} lacks the capability {event} needs"));
     }
     None
+}
+
+/// The user stopped `key`'s program. A command, a view or "Restart" starts
+/// it again.
+pub(crate) fn halt(key: &str, cx: &mut App) {
+    if !cx.has_global::<Workers>() {
+        return;
+    }
+    let workers = cx.global_mut::<Workers>();
+    let Some(worker) = workers.running.remove(key) else {
+        return;
+    };
+    workers.stopping.insert(key.to_owned());
+    workers.halted.insert(key.to_owned());
+    std::thread::spawn(move || worker.stop());
+    crate::plugin_views::worker_stopped(key, cx);
+    publish_hooks(cx);
+    cx.refresh_windows();
 }
 
 /// Stops `key`'s worker (reason `restart`) and starts it again; `then`

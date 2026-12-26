@@ -954,6 +954,8 @@ pub(crate) struct MenuAction {
     pub shortcut: Option<SharedString>,
     pub icon: Option<&'static str>,
     pub icon_artwork: Option<&'static str>,
+    /// A picture on disk, such as a plugin's icon.
+    pub icon_file: Option<std::path::PathBuf>,
     pub image: Option<&'static str>,
     pub icon_color: Option<Hsla>,
     /// A provider logo shown with `value`, as the model row's harness icon.
@@ -1065,6 +1067,11 @@ impl MenuAction {
     pub(crate) fn icon_artwork(mut self, path: &'static str) -> Self {
         self.icon = None;
         self.icon_artwork = Some(path);
+        self
+    }
+    pub(crate) fn icon_file(mut self, path: std::path::PathBuf) -> Self {
+        self.icon = None;
+        self.icon_file = Some(path);
         self
     }
     pub(crate) fn image(mut self, provider: &'static str) -> Self {
@@ -1817,6 +1824,15 @@ impl Menu {
                         .object_fit(gpui::ObjectFit::Contain),
                 )
             })
+            .when_some(action.icon_file.clone(), |d, path| {
+                d.child(
+                    crate::image_memory::thumbnail(path)
+                        .size(px(icon_size))
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .object_fit(gpui::ObjectFit::Contain),
+                )
+            })
             .when_some(action.image, |d, provider| {
                 d.child(provider_icon(provider, icon_size))
             })
@@ -1827,6 +1843,7 @@ impl Menu {
                 style == MenuStyle::Code
                     && action.icon.is_none()
                     && action.icon_artwork.is_none()
+                    && action.icon_file.is_none()
                     && action.image.is_none(),
                 |d| d.child(div().size(px(icon_size)).flex_shrink_0()),
             )

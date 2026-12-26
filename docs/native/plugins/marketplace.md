@@ -1,7 +1,7 @@
 # Plugins: the store (marketplace)
 
-Status: design decided 2026-12-20 (§16).
-Nothing here is built. It is phase P5 of
+Status: design decided 2026-12-20 (§16). M1 and M2 are built; §15 says what
+each step delivers and what M2 left for later. It is phase P5 of
 [design.md](design.md) §15 and follows its rule: **the marketplace adds a
 source, not a format.** Manifest, content hash, consent fingerprint, access
 growth, lockfile and the install pipeline stay as they are; this page adds a
@@ -76,7 +76,7 @@ store page and its consent screen:
   (packaging.md §3 step 3). Installing `acme.foo` from the catalog when a Git
   `acme.foo` is installed asks the user to remove the Git one first.
 - A tier risk badge sits beside the source badge (§7.2), so "Official, Full
-  access" and "Community, Colors only" both read at a glance.
+  access" and "Community, No code" both read at a glance.
 
 ## 4. Repositories and data flow
 
@@ -120,7 +120,9 @@ Obsidian):
 
 - Reviewers read the diff of exactly what will ship.
 - CI builds every binary and bundle from the reviewed source, so what users
-  run matches what was read. No prebuilt binaries are accepted in a PR.
+  run matches what was read. No prebuilt binaries are accepted in a PR,
+  and a community plugin's manifest may not name `artifacts` (binaries
+  downloaded from elsewhere): their SHA-256 pins a file, not its source.
 - Takedown, a forced fix or adopting an abandoned plugin needs no one
   else's repository.
 - The cost is review load; §6.4 keeps it bounded.
@@ -338,6 +340,11 @@ Wire format (`socode_plugins::catalog::{signed, trust}`):
   "publisher" }`; its identity for the access-growth rule is
   `catalog:<url>#<publisher>` (the serial is left out, so an update from the
   same catalog is not a moved source).
+- Icons and screenshots come from the catalog's immutable addresses, named
+  by their hash and checked against it, into
+  `<data>/Plugins/catalog/images/` (at most 200 MiB, the least recently used
+  go first). Plugin pages that were opened are kept in
+  `<data>/Plugins/catalog/plugins/` and shown when there is no network.
 - Several catalogs: the official one is built in; `plugins.catalogs` lists
   others as `{ url, rootKey }` (a company's private store, §10.3).
 
@@ -369,6 +376,15 @@ socode-catalog build  <plugins dir> --shelf … --catalog <dir> --previous <dir>
 - `catalog/featured.json` and `catalog/killlist.json` in the repository are
   the unsigned sources of the signed files;
   `catalog/verified-publishers.json` lists the Verified logins.
+- **One publisher for both shelves.** `socodehq/official-plugins` publishes
+  the community shelf too (`--community <plugins dir> --community-commit
+  <sha>`), from a checkout of `community-plugins`' main branch. Two
+  repositories publishing on their own could overwrite each other's catalog
+  and list again what the other unlisted, and the signing key would have to
+  sit beside strangers' code.
+- A community plugin that fails to pack keeps its listed release and is
+  reported under `failed`; it never stops the daily signing. A broken
+  official plugin still fails the build.
 
 ## 6. Submission and review
 
@@ -401,7 +417,8 @@ All must pass before a human looks:
 - **Least access**: for `script` plugins, a static pass over the bundle lists
   host methods used; a declared capability no method uses is flagged
   ("`clipboard:read` is declared but never used"), a used method not
-  declared is an error (it would fail at runtime anyway).
+  declared is flagged too (the text scan can be wrong, and the call would
+  fail at runtime anyway).
 - **Build from source** in a hermetic job (no network after dependency
   fetch, `npm ci --ignore-scripts`, `go build -trimpath`, `cargo build
   --locked`), twice; the two content hashes must match (reproducible).
@@ -434,9 +451,14 @@ All must pass before a human looks:
 - **Updates**: every release is reviewed (Raycast), but the depth depends on
   what changed: an update with no access growth gets a code diff review; one
   that grows access, raises the tier or touches hooks gets a full review.
-- `native` plugins and anything with `agent:hooks`, `agent:launch`,
-  `agent:transcripts`, `db:write` or `browser:control` need two human
-  approvals from the team.
+- One human approval merges, whatever the tier. For `native` plugins and
+  anything with `agent:hooks`, `agent:launch`, `agent:transcripts`,
+  `db:write` or `browser:control` it is always a full review.
+- A serious finding in the AI note blocks the PR until a reviewer writes why
+  it is fine.
+- GitHub lets nobody approve their own PR. The project lead merges their own
+  plugins with an administrator's bypass once every check and the AI note are
+  clean; nobody else has this exception.
 - Labels: `new-plugin`, `update`, `access-growth`, `needs-changes`,
   `approved`, `published`. A PR in `needs-changes` for 30 days is closed.
 
@@ -483,7 +505,10 @@ visible in every SOCode within about 10 minutes.
 ### 6.7 After listing
 
 - **Report** button on every store page (malware, broken, misleading,
-  copyright). Reports land in D1 and open a private issue for reviewers.
+  copyright, other). The app opens the same form on the plugin's web page
+  (`?report=<version>`), which needs no sign-in. Reports land in D1
+  (`POST /v1/reports/<key>`); reviewers read them with `npm run moderate --
+  reports` in the socode.dev repository and delete each with `resolve`.
 - **States**: `listed`, `unlisted` (installs keep working, not searchable),
   `deprecated` (with a replacement key), `removed` (on the kill list).
 - **Takedown**: a malicious release goes on the kill list; every SOCode stops
@@ -507,7 +532,7 @@ This holds today and the store makes it visible:
   in red, the review is stricter (§6.3), and a later Seatbelt profile built
   from the declared capabilities (security.md §13) would make "declared or
   denied" true for them as well. Decided: community `native` plugins are
-  accepted from any author before that, with two human approvals, built by
+  accepted from any author before that, with a full human review, built by
   CI from reviewed source, never in the fast lane.
 
 ### 7.2 Risk level
@@ -517,7 +542,7 @@ web:
 
 | Level | When | Badge |
 |---|---|---|
-| Colors only | `data` with themes, keybindings, aliases, templates | grey |
+| No code (`colors-only` in the catalog) | `data` with themes, keybindings, aliases, templates | grey |
 | Sealed | `web` (no network) | grey |
 | Limited | `script` with none of the below | blue |
 | Network | `script` with `net` | amber |
@@ -539,60 +564,72 @@ chrome; the website only shows them.
 
 ### 8.1 Accounts
 
-Sign in with GitHub, on the website (OAuth) and in the app (OAuth device
-flow, token in the keychain `dev.socode.desktop.plugins`). An account is
-needed only to rate, report or publish; browsing and installing never need
+Sign in with GitHub, in the app, by GitHub's device flow. An account is
+needed only to rate or report a review; browsing and installing never need
 one.
+
+- The store's Worker (`plugins/` in `socodehq/socode.dev`) runs the flow with
+  an OAuth app that asks for **no scope**. GitHub's token is used once, for
+  the public profile, and forgotten; it never reaches the app.
+- The app gets a session of its own: a random token in the keychain
+  (`dev.socode.desktop.plugins`, `store-session@<host>/<data folder>`), of
+  which the server keeps only the SHA-256. An account has at most 3 sessions
+  and each ends after a year.
+- The server keeps the GitHub id, login, the account's age and its public
+  organizations (for "cannot rate your own"). Deleting the account in the app
+  (Plugins → Installed) deletes all of it with the ratings; a rating the
+  reviewers removed leaves its bare number, or deleting the account would be
+  the way around them.
 
 ### 8.2 Ratings
 
-Decided: 1–5 stars with an optional review, plus a "Save for later" list
-that needs no account and is kept on the Mac.
+Decided: 1–5 stars with an optional review.
 
 - One rating per account per plugin, editable, with an optional review
   (≤ 1 000 characters), tied to the version it was written for.
-- Shown as average, count and the five-bar distribution. Sorting by rating
-  uses a Bayesian average (prior of 10 ratings at the catalog mean), so one
-  5-star rating does not top the list.
-- Authors may answer a review once; reviews can be reported; reviewers can
-  hide them.
+- Shown as average, count and the five-bar distribution, live from
+  `GET /v1/ratings/<key>` when somebody opens the Ratings tab; lists and
+  cards use the average in the signed index. "Top rated" sorts as if ten more
+  people had given three stars, so one 5-star rating does not top the list.
+- Reviews can be reported; reviewers hide the text or remove the rating
+  (`npm run moderate` in the site repository).
+- Ratings are written only in the app. The website shows them and offers
+  "Rate in SOCode" (a deep link, §9.5).
 
-**Who can rate.** A rating counts only from a signed-in GitHub account
-**linked to a SOCode install that has the plugin installed from the
-catalog**:
+**Who can rate.** A signed-in GitHub account with an **install receipt** for
+the plugin:
 
-- *Install key.* Signing in from the app makes an Ed25519 key pair for that
-  install (private key in the keychain) and registers the public key with
-  the account. It is separate from the anonymous usage id (privacy.md), and
-  exists only for users who sign in. Rating requests from the app are signed
-  with it.
-- *Install receipt.* When a catalog package is downloaded by a signed-in
-  install, the server returns a receipt `{ plugin key, install key hash,
-  time }` signed by the catalog key, stored only in the plugin's data on the
-  Mac. A rating must present a receipt at least 24 hours old for that
-  plugin. The server stores only a hash of each used receipt, to refuse
-  reuse.
-- Ratings are written only in the app, where the receipt is. The website
-  shows them and offers "Rate in SOCode" (a deep link, §9.5), so the server
-  never needs to know which plugins an account has installed.
+- A package download that names its `reason` answers with a receipt in the
+  header `x-socode-receipt`: the plugin and the time, signed (HMAC) with a
+  key only the Worker has. Everybody gets one, signed in or not, so the
+  server never learns which plugins an account has installed, and somebody
+  who signs in later can rate at once.
+- The app keeps the first receipt of an install (`plugins.receipt.<key>` in
+  its database) until the plugin is uninstalled.
+- A new rating shows a receipt; it can be given right after the install (the
+  24 hour wait was dropped on 2026-12-26). The server keeps the receipt's
+  hash, so one receipt makes one rating.
 
 **Abuse.** Ratings are cheap to fake, so the rules make each fake cost a
-real, aged GitHub account and a real install, and look for patterns:
+real, aged GitHub account and a real install, and look for bursts:
 
 | Rule | Stops |
 |---|---|
-| GitHub account at least 30 days old and not flagged by GitHub as spam | fresh throwaway accounts |
-| An account links at most 3 installs; an install links at most 1 account at a time (moving it takes 7 days) | one Mac rating with many accounts, one account rating from many Macs |
-| Receipt older than 24 h, from a real package download | rating without installing |
-| Maintainers of a plugin, and members of the GitHub organization that publishes it, cannot rate it | self-rating |
-| At most 10 ratings per account per day and 30 per install per week; Cloudflare rate limits per address (in memory, never stored) and Turnstile on the website | scripts |
-| New ratings enter `pending` and count after 48 h, unless held | bursts landing before anyone looks |
-| A burst detector per plugin (ratings per hour against its download rate, share of young accounts, accounts that rated the same set of plugins) holds the burst for a reviewer | rating rings |
-| Ratings from accounts later found in a ring are removed everywhere; the plugin's author, if involved, loses Verified and may be delisted | paid or traded ratings |
+| GitHub account at least 30 days old | fresh throwaway accounts |
+| Receipt used once, from a real package download | rating without installing |
+| The publisher, the maintainers and members of the publishing GitHub organization (public memberships) cannot rate a plugin | self-rating |
+| At most 10 new ratings per account per day; Cloudflare rate limits per address and account (in memory, never stored) | scripts |
+| New ratings are `pending` and count after 48 h | bursts landing before anyone looks |
+| More new ratings of a plugin in a day than 10 or 25 % of its installs in the last 7 days, whichever is larger, are held for a reviewer | rating rings |
+| Ratings from accounts later found in a ring are removed and the accounts blocked; the plugin's author, if involved, loses Verified and may be delisted | paid or traded ratings |
 | Offering anything in return for a rating, or asking for one inside the plugin more than once, breaks the store rules | incentivized ratings |
 
 The page shows how many ratings are pending or were removed, so a sudden
 change is explained.
+
+Not built: an author's answer to a review (comes with the community shelf),
+the local "Save for later" list, GitHub's spam flag, and finding rings by
+the accounts that rated the same plugins.
 
 ### 8.3 Install counts
 
@@ -602,10 +639,15 @@ Within what [privacy.md](../privacy.md) promises:
   with `reason=install|update|repair` in the query, per plugin per day in D1.
   No IP address, install id or user agent is stored. "Installs" on the store
   is the sum of `install`.
-- **Active installs** (optional, a second number): when "Share anonymous
-  usage counts" is on, the existing daily update check adds the keys of
-  installed **catalog** plugins (never folder or Git ones) and whether each
-  is enabled. privacy.md must list this before it ships.
+- **Active installs**, a second number (built 2026-12-26): while "Share
+  anonymous usage counts" is on, the installed app posts the keys of the
+  **catalog** plugins that are on (never folder or Git ones, never those that
+  are off) to `/v1/active` once per UTC day, without the install id
+  (`socode_core::plugin_active`). The Worker counts a key once per plugin,
+  day and address, the same way as a download, ignores keys nobody installed
+  from the store, and publishes the best day of the last seven as `active`,
+  never more than the installs. Macs behind one address count as one.
+  privacy.md describes it.
 - Shown rounded ("12.4k"), with `installs7d` for "Trending".
 - **Inflated counts**: a script fetching a package a thousand times must not
   make a plugin "popular". A download counts once per plugin per day per
@@ -616,6 +658,13 @@ Within what [privacy.md](../privacy.md) promises:
   sequence (catalog entry fetched, then the package) and bursts far above a
   plugin's usual rate are counted apart and left out of "Installs" and
   "Trending" until a reviewer clears them.
+- As built (2026-12-24): an IPv6 address counts as its /64 network; a burst
+  is more than 100 downloads an hour that are also more than 10 times the
+  plugin's usual hour; the check of the app's normal sequence is not built.
+  The Worker publishes the sums at `/v1/counts.json`; the publish job signs
+  them into the index (`socode-catalog build --counts`), and apps and the
+  website read them only there. Apps send `reason` since 0.1.22, so older
+  ones are not counted.
 
 ## 9. The store screen
 
@@ -648,17 +697,24 @@ changes to either.
 
 - Search across name, tagline, keywords, publisher, command and tool titles
   (client side over `index.json`, typo tolerant).
-- Shelves: Featured (collections from `featured.json`), Official, then
-  categories (themes, editors, languages, agents, cloud, data,
-  productivity, other).
+- Featured (collections from `featured.json`) and themes come first, then two
+  shelves that never mix: **Official**, SOCode's own plugins on a panel with
+  the light of socode.dev's first screen, and **Community**, everyone
+  else's. Search, a category and an author's list use the same two shelves.
+- Categories: themes, editors, languages, agents, cloud, data, productivity,
+  other.
 - Sort: popular (installs), trending (7 days), top rated, newest,
   recently updated.
-- Filters: shelf (official, verified, community), risk level ("no
-  network", "no full access"), works on this Mac (target and
-  `minimumSocode`), installed, has updates.
-- Card: icon, name, publisher with badge, tagline, installs, rating, risk
-  badge, and one button whose state is `Install`, `Installed`, `Update`,
-  `Review update`, `Needs SOCode x.y`, `Not for this Mac`.
+- Card: icon, name, author, tagline, installs, rating, and one button whose
+  state is `Install`, `Installed`, `Update`, `Review update`,
+  `Needs SOCode x.y`, `Not for this Mac`. Cards do not tell the access
+  (decided 2026-12-24): the plugin's page does, and the sheet before
+  installing always does.
+- Lists tell the author in words: "Author: SOCode" with a yellow check, or
+  "Author: Acme". SOCode's card on a plugin's page has its bare mark, the
+  check and the same light. Only the official shelf gets
+  them, never a name: a community author
+  who calls themselves "SOCode" is drawn like anyone else.
 
 ### 9.3 Plugin page
 
@@ -678,7 +734,10 @@ Body, in tabs or sections:
 - **Access** (§7.3).
 - **Ratings & reviews**.
 - **Changelog**: CHANGELOG.md per version, each with its access change.
-- **Details** (side column): version, updated, first published, download
+- **Author** (side column, first): picture, name, official, verified or
+  community, how many plugins and installs they have, their pages and "All
+  plugins by" them.
+- **Details** (side column, under it): version, updated, first published, download
   size and installed size for this Mac's target, tier, platforms, minimum
   SOCode, licence, source (the folder in the monorepo at the release's
   commit), homepage, support link, maintainers, categories, keywords, key.
@@ -687,15 +746,33 @@ Body, in tabs or sections:
 
 ### 9.4 Where it lives in SOCode
 
-A title tab named **Plugins**, opened from the command palette ("Plugins:
-Browse"), Everywhere, the mode bar's `+` menu, Settings → Plugins (which
-becomes the store's Installed tab plus the global options: update policy,
-catalogs, the master switch) and deep links. Three tabs:
+A title tab named **Plugins** (`plugin_store` in `socode-gpui`), opened from
+the command palette and Everywhere ("Open Plugins"), the View menu, the
+footer ("Plugins", whose menu lists the installed plugins and leads to the
+screen; a right click takes the button off the footer and Settings → Plugins
+brings it back),
+Settings → Plugins (which only leads here) and deep links. It is not
+restored after a restart. Three tabs, in a bar that stays over every page (a
+plugin's page has its way back there):
 
 - **Discover**: §9.2 and §9.3.
 - **Installed**: every plugin from every source with its badges, switches
   and the monitor (§11).
 - **Updates**: pending updates, "Review update" sheets, "Update all".
+
+Waiting updates are told in one place outside the screen: the footer's
+updates chip, together with SOCode's and the harnesses'. It installs them,
+sends those that ask for more access to their review, and Dismiss hides a
+plugin's update until a newer version is out or SOCode restarts.
+
+Its look was approved as a mockup on 2026-12-24: artwork behind the title in
+SOCode's own neutral theme, and the theme's own colors without artwork in
+any other. A plugin's pictures stand on a backdrop chosen by what it
+contributes. The top row is the first collection of `featured.json`, or up
+to three official plugins when there is none.
+
+README pictures are not loaded: a README must not make the app contact
+another server. Their text stays.
 
 Images (icons, screenshots) are fetched from the catalog's immutable URLs
 into a disk cache (`<data>/Plugins/catalog/images/`, at most 200 MiB, least
@@ -706,13 +783,13 @@ Markdown view, links opening in the browser, raw HTML not rendered.
 
 The website's button reads "Install in SOCode" and opens
 `socode://plugins/<publisher>/<id>[@version]`. SOCode registers the
-`socode` scheme with macOS (today `CFBundleURLSchemes` lists only `http` and
-`https`; the in-app browser's internal `socode://` pages must not be
-reachable from outside, so the handler accepts only the `plugins/` path).
+`socode` scheme with macOS. The in-app browser's internal `socode://` pages
+must not be reachable from outside, so the handler accepts only the
+`plugins/` path and `socode://prompt` (docs/native/modes.md).
 A link always opens the plugin page in the Plugins tab; installing still
 takes the user's click on the consent sheet. Without SOCode installed, the
 button falls back to the download page. `socode://plugins/<publisher>/<id>/
-rate` opens the rating form (§8.2).
+rate` opens the plugin's ratings (§8.2).
 
 ## 10. Other sources
 
@@ -742,15 +819,15 @@ home for internal plugins such as the Launchpad GUI.
 
 ## 11. Installed plugins: state, performance, control
 
-Settings → Plugins (native) is the place for everything installed. It
+Plugins → Installed is the place for everything installed. It
 grows into:
 
 ### 11.1 Each plugin
 
 - State: running, idle, stopped, waiting for `requires`, needs review,
   errored (with the reason), disabled, killed.
-- Switches: on/off everywhere, on/off for this project
-  (`plugins.projectDisabled.<project>`), agent tools per project (exists),
+- Switches: on/off everywhere, on/off for this project, its agent tools
+  included (`plugins.projectDisabled.<project>`, packaging.md §5),
   auto-update (inherits `plugins.updatePolicy`).
 - Actions: open, settings, view access, view logs, restart, roll back to
   the previous version, update, report, uninstall (with "keep data").
@@ -766,13 +843,20 @@ row per plugin, sortable:
 | CPU | average over the last minute, from the 2 s samples design.md §4 already takes |
 | Start time | worker spawn to `ready` |
 | Calls | count, average and p95 response, slowest with its method |
-| Hook deadlines missed | `plugin_hooks::missed` (design.md §14 follow-up) |
+| Hook deadlines missed | `plugin_hooks::on_missed` |
 | Restarts and crashes | last 24 h |
 | Rate limited | count |
 | Disk | install folder and plugin data |
 
 With a stop button per row and a sparkline per plugin. Numbers stay on the
 Mac; they are never sent anywhere.
+
+As built (2026-12-26): Plugins → Monitor (`plugin_store/monitor.rs`,
+`socode_core::plugin_stats`). It samples every 2 s only while it is on
+screen. A script plugin's CPU is its own thread's time in the shared plugin
+host, asked with `host.usage`, which its code does not see. Response times
+are over the last 256 calls. "Stop" ends the worker without
+turning the plugin off; using the plugin starts it again.
 
 ### 11.3 When a plugin hurts
 
@@ -784,6 +868,11 @@ Mac; they are never sent anywhere.
 - **Find the culprit**: turns off half of the active plugins, asks "Is it
   fixed?", and halves again (VS Code's extension bisect), then offers to
   keep the culprit off and to report it.
+- As built (2026-12-26): plugins kept off by a safe start or the search are
+  "held" (`socode_core::plugin_hold`): for this run only, never stored, so a
+  restart always gives them back. The search holds a plugin together with
+  those that require it. The questions and notices are a card in the notice
+  stack (`plugin_control.rs`).
 
 ## 12. Updates
 
@@ -791,8 +880,8 @@ Mac; they are never sent anywhere.
   does not grow access installs quietly when the plugin is idle; one that
   grows access waits as "Review update" with only the new lines on its
   sheet (Chrome holds such updates the same way).
-- `plugins.updatePolicy`: `auto` (default once the store ships) or
-  `manual`; per plugin override.
+- `plugins.updatePolicy`: `manual` (the default in the first release) or
+  `auto`; `plugins.updatePolicy.<key>` overrides it for one plugin.
 - The store's Updates tab and a badge on the Plugins tab show pending
   updates; "Update all" updates those that do not grow access.
 - An app too old for a plugin's newest release keeps the newest release it
@@ -899,11 +988,11 @@ Not built now. What the design keeps open:
 
 | Step | Delivers | Proven by |
 |---|---|---|
-| M1 Catalog | `socode-plugins` (done 2026-12-20): catalog and kill list types, signature chain, release selection, risk level, `reason`, `store.json` and the store lint, real `since` tables and the SOCode floor check (`compat`). Done 2026-12-23: packages and pinned native binaries, the client (`plugin_catalog`) with kill list, `plugin search`, `plugin install <publisher.id>`, `plugin validate --store`, and the publishing tool (`socode-catalog`, §5.3). 2026-12-24: the first root key, `socodehq/official-plugins`, and the Worker at `plugins.socode.dev`. Still to do: the signed `roots/1.json`, the first publish, a release | Dracula, Excalidraw and agent-guard installed from the catalog in a release build |
-| M2 Store | the native store (§9), the website at `socode.dev/plugins`, deep links, download counts, update checks and auto-update | install from the website button |
-| M3 Community | `socodehq/community-plugins`, store lint, reproducible builds, smoke test runner, AI review note, `plugin publish`, reviewer guide, report button, kill list in use | a first outside author's plugin, reviewed and listed |
-| M4 Accounts | GitHub sign-in, ratings and reviews, verified authors, author page with install charts | — |
-| M5 Control | plugin monitor, per-project switches, safe start, culprit finder, active install counts | — |
+| M1 Catalog | `socode-plugins` (done 2026-12-20): catalog and kill list types, signature chain, release selection, risk level, `reason`, `store.json` and the store lint, real `since` tables and the SOCode floor check (`compat`). Done 2026-12-23: packages and pinned native binaries, the client (`plugin_catalog`) with kill list, `plugin search`, `plugin install <publisher.id>`, `plugin validate --store`, and the publishing tool (`socode-catalog`, §5.3). 2026-12-24: the first root key, `socodehq/official-plugins`, the Worker at `plugins.socode.dev` and the first publish | Dracula, Excalidraw and agent-guard installed from the catalog in a release build |
+| M2 Store | built 2026-12-24 for the release after 0.1.22: the native store (§9), the website at `socode.dev/plugins`, deep links, download counts, update checks and auto-update (off by default). Left for later: search over command and tool titles, video, "more from" an author, install disabled, install buttons for `requires`, updates that wait for a newer SOCode in the Updates tab | install from the website button |
+| M3 Community | in progress since 2026-12-25 (written, not yet published): `socodehq/community-plugins`, store lint, reproducible builds, smoke test runner, AI review note, `plugin publish`, reviewer guide, report button, kill list in use | a first outside author's plugin, reviewed and listed |
+| M4 Accounts | GitHub sign-in, ratings and reviews (built 2026-12-24, §8.2), the author page with installs by day at `socode.dev/plugins/authors/<login>` (live 2026-12-25; `authors` can therefore never be a publisher's login), the Verified badge (shown wherever the catalog marks an author; nobody is marked yet) | — |
+| M5 Control | per-project switches (built 2026-12-24); plugin monitor, safe start, culprit finder and active install counts (built 2026-12-26, §8.3, §11.2, §11.3; ships with the next release) | — |
 | Later | private catalogs, Seatbelt for native, paid plugins | — |
 
 ## 16. Decisions
@@ -913,8 +1002,8 @@ Decided 2026-12-20:
 | Question | Decision |
 |---|---|
 | Store in the app | native, drawn by GPUI; the website mirrors it (§9.1) |
-| What a star is | 1–5 ratings with reviews, plus a local "Save for later" (§8.2) |
-| Community `native` plugins | accepted from any author, two human approvals, built by CI, never auto-merged (§7.1) |
+| What a star is | 1–5 ratings with reviews (§8.2) |
+| Community `native` plugins | accepted from any author, one human approval (two until 2026-12-25), built by CI, never auto-merged (§7.1) |
 | Auto-merge | yes, for Verified authors' updates without access growth, never `native` (§6.4) |
 | Manifest format | JSON only, `socode-plugin.json` (§4.2) |
 | Repositories | two: `socodehq/official-plugins`, `socodehq/community-plugins` (§4.1) |
@@ -926,3 +1015,26 @@ Decided 2026-12-20:
 | Names | **plugin** for the item, **Plugins** for the place (the tab, "SOCode Plugins"); "extension" is left to the browser's Chrome extensions, "store" stays inside the code, "marketplace" waits for paid plugins |
 | Official plugins at launch | Dracula, Excalidraw and agent-guard |
 | Order | M1–M5 as in §15; private catalogs later |
+
+Decided 2026-12-24:
+
+| Question | Decision |
+|---|---|
+| Look of the store | the approved mockup (§9.4) |
+| Automatic updates | off by default in the first release; an update that asks for more access always waits for a review (§12) |
+| Settings → Plugins | everything moved to the Plugins screen; settings keep a link |
+
+Decided 2026-12-25, for the community shelf:
+
+| Question | Decision |
+|---|---|
+| Scope | all of M3 before the release; the repository, its CI and the Worker may go live earlier |
+| Who may submit | everyone, as soon as the repository is public; by a pull request made by hand until `plugin publish` ships |
+| Approvals | one person, for every tier (§6.3) |
+| AI review note | on every PR by itself, with the project lead's Claude account and no spending limit; a serious finding blocks until a reviewer explains; a repository variable turns it off |
+| Fast lane | built, but off until there are Verified authors and the checks have proven themselves |
+| Reports | no sign-in; a copyright report needs contact details; a report never hides a plugin by itself |
+| Refused | malware, broken plugins, copyright violations, obfuscated code, code downloaded and run after the review, undisclosed data collection, advertising, copies of a listed plugin; usefulness is not judged |
+| Plugins for paid services | accepted when their page says so; selling inside a plugin is not |
+| Brand names | allowed, except "SOCode" and "official" |
+| Abandoned plugins | stay listed as long as they work |

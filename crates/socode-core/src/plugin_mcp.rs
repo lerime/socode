@@ -107,6 +107,13 @@ const TOOLS: &[Tool] = &[
         read_only: true,
     },
     Tool {
+        name: "plugin_publish",
+        description: "Prepare a plugin folder for the community store: run the store's checks and list the source files and access that would be sent, with the command that sends them. It opens nothing itself: publishing is public, so show the user the files and the access and ask them to run the command.",
+        properties: PATH,
+        required: &["path"],
+        read_only: true,
+    },
+    Tool {
         name: "plugin_inspect",
         description: "What a plugin folder contributes and asks for: every contribution, the capabilities, the access lines the consent screen shows, the content hash and the fingerprint the user would approve. Never runs code.",
         properties: PATH,
@@ -229,6 +236,7 @@ pub fn tool_definitions() -> Vec<Value> {
 pub fn agent_server(data_dir: &Path) -> Option<AgentMcpServer> {
     let executable = std::env::current_exe().ok()?;
     Some(AgentMcpServer {
+        plugin: None,
         name: SERVER_NAME.into(),
         command: executable.to_string_lossy().into_owned(),
         args: vec![
@@ -284,6 +292,19 @@ fn dispatch(database: &Path, tool: &str, arguments: &Value) -> Result<Value, Fai
             optional(arguments, "name"),
         )?,
         "plugin_validate" => plugins_cli::validate(&folder_of(database, text("path")?)?)?,
+        "plugin_publish" => {
+            let folder = folder_of(database, text("path")?)?;
+            let options = crate::plugin_publish::Options {
+                owner: None,
+                dry_run: true,
+            };
+            let mut value = crate::plugin_publish::publish(&folder, &options)?;
+            value["command"] = json!(format!(
+                "socode-gpui plugin publish '{}'",
+                folder.to_string_lossy().replace('\'', "'\\''")
+            ));
+            value
+        }
         "plugin_inspect" => plugins_cli::inspect(&folder_of(database, text("path")?)?)?,
         "plugin_check" => crate::plugin_check::check(
             &folder_of(database, text("path")?)?,
@@ -582,13 +603,24 @@ fn plugin_tool_definition(tool: &PluginTool) -> Value {
     })
 }
 
-/// The agent tools of the plugins installed in `database`'s data folder;
+/// The agent tools of the plugins installed in `database`'s data folder and
+/// not turned off for the folder this process (the agent's own) runs in;
 /// none when it cannot be read.
 fn installed_tools(database: &Path) -> Vec<PluginTool> {
-    match Store::open_monocode(database) {
-        Ok(store) => plugin_tools(&plugins::load(&store, Verify::Lockfile)),
-        Err(_) => Vec::new(),
-    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    tools_at(database, &cwd.to_string_lossy())
+}
+
+fn tools_at(database: &Path, cwd: &str) -> Vec<PluginTool> {
+    let Ok(store) = Store::open_monocode(database) else {
+        return Vec::new();
+    };
+    let plugins = plugins::load(&store, Verify::Lockfile);
+    let own = crate::plugin_scope::stored(&store);
+    let off = crate::plugin_scope::find(&crate::plugin_scope::with_dependents(&own, &plugins), cwd);
+    let mut tools = plugin_tools(&plugins);
+    tools.retain(|tool| !off.contains(&tool.key));
+    tools
 }
 
 /// Read-only plugin tools as Claude names them, published when the plugins
@@ -697,7 +729,7 @@ fn call_plugin_tool(database: &Path, name: &str, arguments: Value) -> Value {
         .find(|t| t.name == name)
     else {
         return tool_error(format!(
-            "No plugin tool \"{name}\": its plugin may have been turned off or removed."
+            "No plugin tool \"{name}\": its plugin may have been turned off (here or everywhere) or removed."
         ));
     };
     tool_result(&door(
@@ -822,6 +854,7 @@ mod tests {
                 "plugin_list",
                 "plugin_create",
                 "plugin_validate",
+                "plugin_publish",
                 "plugin_inspect",
                 "plugin_check",
                 "plugin_dev_load",

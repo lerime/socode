@@ -11,6 +11,10 @@ use socode_plugins::{Error, MANIFEST_FILE, Manifest, Result, install};
 /// Official plugins are `socode.<id>`, whichever organization hosts them.
 const OFFICIAL_PUBLISHER: &str = "socode";
 
+/// Logins that cannot publish: `socode.dev/plugins/authors/<login>` is where
+/// the author pages live.
+const TAKEN_LOGINS: &[&str] = &["authors"];
+
 /// Files that ship whatever `files` in `store.json` says.
 const ALWAYS: &[&str] = &[
     MANIFEST_FILE,
@@ -28,6 +32,7 @@ pub struct Source {
     pub folder: PathBuf,
     /// The GitHub login that owns it; `socode` for official plugins.
     pub login: String,
+    pub shelf: Shelf,
     pub key: String,
     pub manifest: Manifest,
     pub store: Store,
@@ -42,6 +47,12 @@ pub fn find(plugins: &Path, shelf: Shelf) -> Result<Vec<Source>> {
                 return Err(Error::invalid(format!(
                     "plugins/{name} is not a GitHub login"
                 )));
+            }
+            if TAKEN_LOGINS.contains(&name.to_ascii_lowercase().as_str()) {
+                return Err(Error::new(
+                    "publisher_reserved",
+                    format!("plugins/{name}: this name is an address of the store"),
+                ));
             }
             for (id, folder) in folders(&folder)? {
                 sources.push(Source::read(&folder, &id, &name, shelf)?);
@@ -72,7 +83,7 @@ fn folders(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
 }
 
 impl Source {
-    fn read(folder: &Path, id: &str, login: &str, shelf: Shelf) -> Result<Self> {
+    pub(crate) fn read(folder: &Path, id: &str, login: &str, shelf: Shelf) -> Result<Self> {
         let within = |e: Error| Error::new(e.code, format!("{}: {}", folder.display(), e.message));
         let manifest = Manifest::read(folder).map_err(within)?;
         if manifest.id != id {
@@ -92,6 +103,7 @@ impl Source {
         Ok(Self {
             folder: folder.to_owned(),
             login: login.to_owned(),
+            shelf,
             key: identity::plugin_key(&publisher, &manifest.id),
             manifest,
             store,
@@ -100,7 +112,11 @@ impl Source {
 
     /// Everything wrong with it, for one comment on the pull request.
     pub fn lint(&self) -> Vec<String> {
-        let mut problems = store::lint(&self.folder, &self.manifest);
+        let lint = match self.shelf {
+            Shelf::Community => store::lint_community,
+            _ => store::lint,
+        };
+        let mut problems = lint(&self.folder, &self.manifest);
         if let Err(error) = self.assemble() {
             problems.push(error.message);
         }

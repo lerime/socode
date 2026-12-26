@@ -188,7 +188,8 @@ wrap_request_handler! {
 
     impl RequestHandler {
         // A click to another site in a page that peeks stops here; the
-        // host shows it in Peek (BrowserView::set_peek_host).
+        // host shows it in Peek (BrowserView::set_peek_host). So does a
+        // click on a link to the app itself, which the host follows.
         fn on_before_browse(
             &self,
             browser: Option<&mut Browser>,
@@ -203,10 +204,14 @@ wrap_request_handler! {
             if user_gesture == 0 || is_redirect != 0 || frame.is_main() == 0 {
                 return 0;
             }
+            let url = CefString::from(&request.url()).to_string();
+            if is_app_link(&url) && sealed_origin(browser.identifier()).is_none() {
+                self.state.send(BrowserEvent::AppLink(url));
+                return 1;
+            }
             let Some(home) = peek_host(browser.identifier()) else {
                 return 0;
             };
-            let url = CefString::from(&request.url()).to_string();
             let method = CefString::from(&request.method()).to_string();
             if !method.eq_ignore_ascii_case("GET") || !peeks(&home, &url) {
                 return 0;
@@ -218,7 +223,7 @@ wrap_request_handler! {
         // A middle or ⌘-click on a link opens a new page (crate::popup).
         fn on_open_urlfrom_tab(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             target_url: Option<&CefString>,
             target_disposition: WindowOpenDisposition,
@@ -226,6 +231,7 @@ wrap_request_handler! {
         ) -> ::std::os::raw::c_int {
             crate::popup::open_url_from_tab(
                 &self.state,
+                browser,
                 target_url,
                 target_disposition,
                 user_gesture != 0,
@@ -389,6 +395,11 @@ wrap_resource_request_handler! {
     }
 }
 
+/// What cancels every request of a page or profile sealed to `origin`.
+pub(crate) fn sealed_requests(origin: String) -> ResourceRequestHandler {
+    SealedRequests::new(origin)
+}
+
 /// Pages that may load only their own origin, by browser id.
 static SEALED: std::sync::LazyLock<Mutex<std::collections::HashMap<i32, String>>> =
     std::sync::LazyLock::new(Default::default);
@@ -434,6 +445,13 @@ fn peek_host(browser: i32) -> Option<String> {
     PEEK_HOSTS.lock().ok()?.get(&browser).cloned()
 }
 
+/// Whether `url` is a link to the app, as macOS hands it those of other
+/// browsers. The scheme of plugin editors, `socode-plugin`, is not one.
+fn is_app_link(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("socode"))
+}
+
 /// Whether `url` is a web page on another site than `home`; `www.` and the
 /// scheme do not count.
 pub(crate) fn peeks(home: &str, url: &str) -> bool {
@@ -458,6 +476,15 @@ pub(crate) fn peeks(home: &str, url: &str) -> bool {
 
 #[cfg(test)]
 mod sealed_tests {
+    #[test]
+    fn app_links_are_told_from_plugin_editors_and_pages() {
+        assert!(super::is_app_link("socode://prompt?text=hello"));
+        assert!(super::is_app_link("SOCODE://plugins/a/b"));
+        assert!(!super::is_app_link("socode-plugin://a.b/index.html"));
+        assert!(!super::is_app_link("https://socode.dev/?u=socode://prompt"));
+        assert!(!super::is_app_link("about:blank"));
+    }
+
     #[test]
     fn sealed_pages_reach_only_their_origin() {
         let origin = "socode-plugin://local.excalidraw/";

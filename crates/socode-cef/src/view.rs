@@ -53,6 +53,9 @@ pub enum BrowserEvent {
     /// ([`BrowserView::set_peek_host`]) to another site: the navigation was
     /// stopped, and the host shows `url` in Peek instead.
     PeekRequested(String),
+    /// A click in the main frame on a `socode://` link, which is the host's
+    /// to follow: the navigation was stopped.
+    AppLink(String),
     /// The page asked for a new window without an opener to keep (a middle
     /// or ⌘-click). No window was created; the host opens the URL as a new
     /// page, and shows it at once when `foreground` (crate::popup).
@@ -656,7 +659,8 @@ impl BrowserView {
         }
         let (state, rx) = PageState::new(None);
         let mut client = page_client(state.clone());
-        let mut context = crate::profile::request_context(&options.profile);
+        let mut context =
+            crate::profile::context_or_refuse(&options.profile).map_err(|_| CreateError::Failed)?;
 
         let bounds = cef::Rect {
             x: 0,
@@ -699,7 +703,8 @@ impl BrowserView {
         let (mut state, rx) = PageState::new(None);
         state.top_level = true;
         let mut client = page_client(state.clone());
-        let mut context = crate::profile::request_context(&options.profile);
+        let mut context =
+            crate::profile::context_or_refuse(&options.profile).map_err(|_| CreateError::Failed)?;
         let window_info = cef::WindowInfo {
             runtime_style: cef::RuntimeStyle::ALLOY,
             bounds: cef::Rect {

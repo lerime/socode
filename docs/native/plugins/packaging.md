@@ -171,7 +171,7 @@ the plugins:
 | `plugins.consent.<key>` | the approved fingerprint |
 | `plugins.devFolders` | `[{ "path", "approvedPath" }]`: development folders |
 | `plugins.modePins` | `[{ "slot", "mode" }]` |
-| `plugins.tools.<key>` | per-project enablement of the plugin's agent tools and MCP servers |
+| `plugins.projectDisabled.<project>` | `["<key>", …]`: plugins turned off in that project only; `<project>` is the main checkout's path |
 | `plugins.keepWarm.<key>` | `false` when the user chose "stop when hidden" for the plugin's mode (default: keep warm) |
 | `plugins.settings.<key>` | the plugin's declared settings (global scope) |
 | `plugins.updatePolicy` | `manual` or `auto` (later, with the catalog) |
@@ -180,18 +180,32 @@ A plugin's state is `disabled` if its key is in `plugins.disabled`, else
 `approved` if `plugins.consent.<key>` equals its current fingerprint, else
 `needs review`.
 
+**Off in one project.** A plugin that is on may be turned off in single
+projects (Plugins → Installed, or its `⋯` menu). There it adds nothing: no
+editors, commands, shortcuts, buttons, new-file templates, modes, panels,
+status items, editor providers, language servers, agent tools, skills or MCP
+servers; its hooks do not run for that project's sessions and files, it gets
+no events from it, and `workspace.readContext` answers `{ "project": "" }`
+while the project is focused. A plugin that `requires` it is off there too.
+Worktrees and folders inside a repository follow the main checkout; a hook of
+an agent session goes by the project the session started in, not by where the
+agent went with `cd`. Themes belong to the whole app and stay, so a plugin
+with nothing but themes has no such switch. The worker keeps running for the
+other projects. An agent session picks a change up at its next turn. This decides where a plugin shows up; it is not a
+sandbox, and what the plugin may reach is still what its access says.
+
 ## 6. Sources
 
 ### Local folder (install)
 
-`socode-gpui plugin install <dir>` or Settings → Plugins → Add → From a
+`socode-gpui plugin install <dir>` or Plugins → Installed → Install from a
 folder. The folder is copied through the pipeline; later edits to the folder
 do nothing until it is installed again. Publisher `local`.
 
 ### Development folder
 
-`socode-gpui plugin dev load <dir>` or Settings → Plugins → Development
-folders. Nothing is copied; the plugin runs from the folder, a file watcher
+`socode-gpui plugin dev load <dir>` or Plugins → Installed → Add development
+folder. Nothing is copied; the plugin runs from the folder, a file watcher
 (`fs_watch`) reloads it on save, and a development plugin overrides an
 installed one with the same key while loaded. Consent is asked once per
 folder: the fingerprint includes the folder's real path and leaves out the
@@ -253,10 +267,10 @@ plugins) or are release assets:
 
 ## 8. Rollback
 
-The previous version folder is kept. Settings → Plugins → ⋯ → "Roll back to
-x.y.z" moves `current` back after the consent check (rolling back to a
-version with less access never asks; to one with more, it does) and records
-the rollback in the lockfile. Only one step back is possible.
+Plugins → Installed → ⋯ → "Install another version…" goes back to any older
+release the catalog still lists and this SOCode can run. It passes the
+consent check like an update: a version with less access never asks, one with
+more does.
 
 ## 9. Uninstall
 

@@ -202,7 +202,7 @@ alone, with a token); without a running app they fail with
 `disable`, `uninstall`, `dev add`/`remove`) make a running app reload at
 once.
 
-- `dev load` adds the folder to Settings → Plugins → Development folders.
+- `dev load` adds the folder to Plugins → Installed.
   The first load asks the user to trust the folder (§7 of
   [security.md](security.md)); later code edits run without asking.
 - `dev watch` loads the folder and prints NDJSON events until stopped. It is
@@ -330,7 +330,9 @@ socode-gpui plugin list
   the store asks for (`store.json`, README, CHANGELOG, licence, icon, a
   reason for each capability, the oldest SOCode the plugin works on). The
   store's CI computes the catalog entry itself (marketplace.md §5.3).
-- Publish only when the user asks: it uses their Git identity.
+- `socode-gpui plugin publish <dir>` opens the pull request (marketplace.md
+  §6.1); `--dry-run` lists what it would send. The `plugin_publish` tool only
+  does the dry run: publishing is public, so the user runs the command.
 
 ## 9. Approval for agents
 
@@ -393,7 +395,7 @@ folder. There is no tool that approves.
 ## 11. The `socode-plugin-authoring` skill
 
 - A short stub skill is installed for Claude Code and Codex when the user
-  turns on plugin authoring in Settings → Plugins. Its description triggers
+  turns on plugin authoring on the Plugins screen. Its description triggers
   on "make, change, fix or ship a SOCode plugin" and on folders containing
   `socode-plugin.json`.
 - The stub only says how to find the binary and to fetch the guide:

@@ -2,6 +2,7 @@
 //! signed catalog. Used by the store repositories' CI and by the people who
 //! hold root keys; the app does not ship it.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -19,8 +20,12 @@ const USAGE: &str = "usage: socode-catalog <command>
                                     write the next <dir>/roots/<serial>.json, signed by each --sign key
   lint <plugins dir> --shelf official|community
                                     check every plugin; prints all problems
+  review <plugins dir> --base <plugins dir> --author <login> --changed <file> --listed <dir>
+       --markdown <file>            check a community pull request; <file> has one changed path a line,
+                                    <dir> the published index.json and plugins/<key>.json
   build <plugins dir> --shelf official|community --catalog <dir> --out <dir> --commit <sha>
-       [--previous <dir>] [--reviewer <login>]
+       [--community <plugins dir> --community-commit <sha>]
+       [--previous <dir>] [--reviewer <login>] [--counts <counts.json>]
                                     build and sign the catalog; the catalog key (what keygen wrote)
                                     comes from the environment variable SOCODE_CATALOG_KEY";
 
@@ -140,6 +145,10 @@ fn run(args: &[String]) -> Result<Value> {
             ],
         )?),
         "lint" => lint(&Args::parse(rest, &["--shelf"])?),
+        "review" => review(&Args::parse(
+            rest,
+            &["--base", "--author", "--changed", "--listed", "--markdown"],
+        )?),
         "build" => build(&Args::parse(
             rest,
             &[
@@ -147,8 +156,11 @@ fn run(args: &[String]) -> Result<Value> {
                 "--catalog",
                 "--out",
                 "--commit",
+                "--community",
+                "--community-commit",
                 "--previous",
                 "--reviewer",
+                "--counts",
             ],
         )?),
         other => Err(usage(&format!("unknown command \"{other}\""))),
@@ -240,6 +252,29 @@ fn lint(args: &Args<'_>) -> Result<Value> {
     Err(Error::new("plugins_invalid", lines.join("\n")))
 }
 
+fn review(args: &Args<'_>) -> Result<Value> {
+    let changed_file = args.need("--changed")?;
+    let changed: Vec<String> = std::fs::read_to_string(changed_file)
+        .map_err(|e| Error::io(changed_file, e))?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let review = catalog::review::review(&catalog::review::Request {
+        plugins: Path::new(args.first()?),
+        base: Path::new(args.need("--base")?),
+        author: args.need("--author")?,
+        changed: &changed,
+        listed: Path::new(args.need("--listed")?),
+    })?;
+    let markdown = args.need("--markdown")?;
+    std::fs::write(markdown, review.markdown()).map_err(|e| Error::io(markdown, e))?;
+    if review.passed() {
+        return serde_json::to_value(review).map_err(|e| Error::new("io", e.to_string()));
+    }
+    Err(Error::new("review_failed", review.markdown()))
+}
+
 fn build(args: &Args<'_>) -> Result<Value> {
     let key = std::env::var("SOCODE_CATALOG_KEY")
         .map_err(|_| usage("the environment variable SOCODE_CATALOG_KEY is missing"))?;
@@ -252,16 +287,45 @@ fn build(args: &Args<'_>) -> Result<Value> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(Error::io(verified_file.display(), e)),
     };
-    let report = catalog::build(&catalog::Build {
-        plugins: Path::new(args.first()?),
+    let counts: BTreeMap<String, catalog::Counts> = match args.one("--counts") {
+        Some(path) => {
+            let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+            let mut file: Value = serde_json::from_slice(&bytes)
+                .map_err(|e| Error::invalid(format!("{path}: {e}")))?;
+            serde_json::from_value(file["plugins"].take())
+                .map_err(|e| Error::invalid(format!("{path}: {e}")))?
+        }
+        None => BTreeMap::new(),
+    };
+    let mut shelves = vec![catalog::ShelfSources {
         shelf: args.shelf()?,
+        plugins: Path::new(args.first()?),
+        commit: args.need("--commit")?,
+    }];
+    match (args.one("--community"), args.one("--community-commit")) {
+        (None, None) => {}
+        (Some(plugins), Some(commit)) if shelves[0].shelf == Shelf::Official => {
+            shelves.push(catalog::ShelfSources {
+                shelf: Shelf::Community,
+                plugins: Path::new(plugins),
+                commit,
+            });
+        }
+        _ => {
+            return Err(usage(
+                "--community and --community-commit go together, beside --shelf official",
+            ));
+        }
+    }
+    let report = catalog::build(&catalog::Build {
+        shelves: &shelves,
         catalog: &dir,
         previous: args.one("--previous").map(Path::new),
         out: Path::new(args.need("--out")?),
         key: &key,
-        commit: args.need("--commit")?,
         reviewer: args.one("--reviewer"),
         verified: &verified,
+        counts: &counts,
         now: now(),
     })?;
     serde_json::to_value(report).map_err(|e| Error::new("io", e.to_string()))
