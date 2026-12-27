@@ -75,6 +75,8 @@ pub(super) enum GroupDrop {
     Strip { group: i64, index: usize },
     /// Onto the middle of the group's body: its strip's end.
     Center(i64),
+    /// Onto a chat's composer: named in its message, moving nowhere.
+    Chat(i64),
 }
 
 #[derive(Default)]
@@ -1140,6 +1142,10 @@ impl Shell {
         let (group, index) = match drop {
             GroupDrop::Strip { group, index } => (group, Some(index)),
             GroupDrop::Center(group) => (group, None),
+            GroupDrop::Chat(chat) => {
+                self.mention_in_chat(source, chat, window, cx);
+                return;
+            }
         };
         if self.workspace.visible_of(group).is_none() {
             return;
@@ -1214,13 +1220,21 @@ impl Shell {
         cx: &App,
     ) -> (Option<(i64, Edge)>, Option<GroupDrop>) {
         let id = source.session();
-        if let Some((group, index)) = self.strip_insert_at(position) {
+        let stays = matches!(source, DragSource::DockTerminal(ix) if self.dock_tab_stays(ix, cx));
+        if let Some((group, index)) = self.strip_insert_at(position).filter(|_| !stays) {
             let own = self.workspace.group_tabs(group).contains(&id);
             return (None, (!own).then_some(GroupDrop::Strip { group, index }));
         }
         let Some((leaf, edge)) = self.pane_hit(position, cx) else {
             return (None, None);
         };
+        if self.over_composer(leaf, position, source, cx) {
+            return (None, Some(GroupDrop::Chat(leaf)));
+        }
+        // A run's tab can be named in a chat but never leaves the dock.
+        if stays {
+            return (None, None);
+        }
         let members = self.workspace.group_tabs(leaf);
         let own = members.contains(&id);
         if own && members.len() <= 1 {
@@ -1255,7 +1269,7 @@ impl Shell {
                 let leaf = match (over, group) {
                     (_, Some(GroupDrop::Strip { .. })) => return true,
                     (Some((leaf, _)), _) | (_, Some(GroupDrop::Center(leaf))) => *leaf,
-                    (None, None) => return false,
+                    (None, None) | (_, Some(GroupDrop::Chat(_))) => return false,
                 };
                 !self.session_summaries.contains_key(&leaf)
                     && !self.workspace.mono_panes.contains_key(&leaf)
@@ -1275,7 +1289,7 @@ impl Shell {
         let target = match (over, group) {
             (_, Some(GroupDrop::Strip { group, .. } | GroupDrop::Center(group))) => group,
             (Some((leaf, _)), None) => leaf,
-            (None, None) => return,
+            (None, None) | (_, Some(GroupDrop::Chat(_))) => return,
         };
         let tab = crate::review::ReviewTab::File {
             cwd: self.git.read(cx).project().into(),

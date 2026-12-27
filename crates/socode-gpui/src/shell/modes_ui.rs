@@ -64,7 +64,7 @@ impl Render for DraggedMode {
 
 /// A tab of the user's own being dragged to another place in the sidebar.
 #[derive(Clone)]
-pub(super) struct DraggedBrowseTab {
+pub(crate) struct DraggedBrowseTab {
     pub pane: i64,
     pub title: SharedString,
 }
@@ -95,7 +95,7 @@ fn drag_chip(title: SharedString) -> gpui::Div {
 
 /// A project's page being dragged to another place among its project's.
 #[derive(Clone)]
-pub(super) struct DraggedBrowsePage {
+pub(crate) struct DraggedBrowsePage {
     pub pane: i64,
     pub title: SharedString,
 }

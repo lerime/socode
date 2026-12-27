@@ -817,6 +817,31 @@ impl Input {
     pub(crate) fn bounds(&self) -> Option<Bounds<Pixels>> {
         self.bounds
     }
+    /// Types a dragged `@` mention at the caret, a space on either side.
+    pub(crate) fn insert_mention(
+        &mut self,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only {
+            return;
+        }
+        let at = self.outside_image(self.clip_offset(self.cursor()), true);
+        let (before, after) = self.content.split_at(at);
+        let lead = if before.is_empty() || before.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        let trail = if after.starts_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        let text = format!("{lead}{token}{trail}");
+        self.replace_completion(at..at, &text, window, cx);
+    }
     pub(crate) fn completion_token(&self) -> Option<socode_core::composer::Token> {
         if self.is_composing() || !self.selection.is_empty() {
             return None;
@@ -2245,10 +2270,14 @@ impl Element for InputElement {
                                     );
                                 }
                             }
-                            MentionIcon::Note => {
+                            MentionIcon::Note | MentionIcon::Open(_) => {
+                                let name = match icon {
+                                    MentionIcon::Open(name) => *name,
+                                    _ => "note",
+                                };
                                 let _ = w.paint_svg(
                                     icon_bounds,
-                                    "note".into(),
+                                    name.into(),
                                     None,
                                     Default::default(),
                                     crate::theme::accent_color(),
@@ -2447,6 +2476,7 @@ mod tests {
         let asset = |token| match MentionIcon::of(token) {
             Some(MentionIcon::File(asset)) => asset.to_string(),
             Some(MentionIcon::Note) => "note".into(),
+            Some(MentionIcon::Open(name)) => name.into(),
             None => String::new(),
         };
         assert_eq!(asset("@src/main.rs"), "mi/rust.svg");

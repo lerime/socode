@@ -14,13 +14,22 @@ pub(super) const ICON_LEN: usize = '\u{2003}'.len_utf8();
 pub(super) enum MentionIcon {
     File(SharedString),
     Note,
+    /// An open tab: the name of its icon.
+    Open(&'static str),
 }
 impl MentionIcon {
-    /// `@path`, `@"spaced path"`, or `@note/slug`.
+    /// `@path`, `@"spaced path"`, `@note/slug`, `@browser:id` or
+    /// `@terminal:id`.
     pub fn of(token: &str) -> Option<Self> {
         let path = token.strip_prefix('@')?;
         if path.starts_with("note/") {
             return Some(Self::Note);
+        }
+        if path.starts_with(crate::open_mentions::PAGE) {
+            return Some(Self::Open("globe"));
+        }
+        if path.starts_with(crate::open_mentions::TERMINAL) {
+            return Some(Self::Open("terminal"));
         }
         let path = path
             .strip_prefix('"')

@@ -14,7 +14,7 @@ pub(super) const RADIUS: f32 = 10.;
 
 /// What follows the pointer while a card is dragged.
 #[derive(Clone)]
-pub(super) struct DraggedCard {
+pub(crate) struct DraggedCard {
     pub id: String,
     pub title: String,
     /// It comes from the backlog panel, not a lane.

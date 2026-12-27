@@ -38,7 +38,7 @@ impl Conversation {
         cx: &gpui::App,
     ) -> Message {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let prepared = self.completion.read(cx).prepare_prompt(&text);
+        let prepared = self.completion.read(cx).prepare_prompt(&text, cx);
         Message {
             prepared_prompt: (prepared != text).then_some(prepared),
             id: format!(
@@ -684,7 +684,7 @@ impl Conversation {
         }
         if save {
             let text = edit.input.read(cx).content.to_string();
-            let prepared = self.completion.read(cx).prepare_prompt(&text);
+            let prepared = self.completion.read(cx).prepare_prompt(&text, cx);
             if let Some(message) = self
                 .follow_ups
                 .state

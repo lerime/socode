@@ -1332,7 +1332,7 @@ impl Conversation {
             ..Default::default()
         });
         if from_composer && settings.prepared_prompt.is_none() {
-            let prepared = self.completion.read(cx).prepare_prompt(&prompt);
+            let prepared = self.completion.read(cx).prepare_prompt(&prompt, cx);
             if prepared != prompt {
                 settings.prepared_prompt = Some(prepared);
             }

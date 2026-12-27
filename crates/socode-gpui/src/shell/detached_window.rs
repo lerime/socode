@@ -1723,6 +1723,12 @@ impl Shell {
         } else {
             (None, None)
         };
+        if let Some(super::GroupDrop::Chat(chat)) = group {
+            // Named in the chat; the tab stays in its window.
+            self.mention_in_chat(DragSource::Pane(id), chat, window, cx);
+            self.come_forward(window);
+            return;
+        }
         match (over, group) {
             (_, Some(group)) if self.workspace.remove_detached(id) => {
                 self.drop_into_group(DragSource::Pane(id), group, window, cx);

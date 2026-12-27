@@ -390,8 +390,11 @@ impl Shell {
         });
     }
     pub(super) fn move_dock_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        // A run or a feature's view reorders but never leaves the dock.
-        let stays = (self.dock_drag.as_ref()).is_some_and(|d| self.dock_tab_stays(d.from, cx));
+        // A feature's view reorders but never leaves the dock; a run's tab
+        // leaves it only to be named in a chat (`pane_drop_target`).
+        let stays = (self.dock_drag.as_ref())
+            .and_then(|d| self.live_terminals().get(d.from).cloned())
+            .is_some_and(|tab| tab.read(cx).hosted_view().is_some());
         let Some(drag) = self.dock_drag.as_mut() else {
             return;
         };

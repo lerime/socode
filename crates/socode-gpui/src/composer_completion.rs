@@ -3,6 +3,7 @@
 use crate::{
     conversation::git_actions::GitAction,
     input,
+    open_mentions::{self, OpenMention},
     popover::{Anchor, AnchorSlot, Side, popover},
     theme::*,
 };
@@ -51,9 +52,28 @@ struct Choice {
     /// A sprint card of this tracker.
     card: Option<socode_core::integrations::Provider>,
 }
+impl Choice {
+    /// A browser tab or terminal of the `@` menu.
+    fn open(mention: &OpenMention) -> Self {
+        Self {
+            label: mention.title.clone(),
+            detail: mention.detail(),
+            insertion: mention.token.clone(),
+            builtin: None,
+            mode: None,
+            file: false,
+            server: None,
+            sign_in: false,
+            group: String::new(),
+            command: false,
+            card: None,
+        }
+    }
+}
 /// The menus' lists: the slash menu's (what SOCode and the provider can
 /// do, the skills installed for this project) and the `@` menu's (project
-/// files, notes, and the cards of the project's sprint when it has one).
+/// files, notes, the cards of the project's sprint when it has one, and the
+/// browser tabs and terminals open in it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MenuTab {
     #[default]
@@ -62,6 +82,8 @@ enum MenuTab {
     Files,
     Notes,
     Sprint,
+    Browser,
+    Terminals,
 }
 impl MenuTab {
     fn label(self) -> &'static str {
@@ -71,6 +93,8 @@ impl MenuTab {
             MenuTab::Files => "Files",
             MenuTab::Notes => "Notes",
             MenuTab::Sprint => "Sprint",
+            MenuTab::Browser => "Browser",
+            MenuTab::Terminals => "Terminals",
         }
     }
     fn id(self) -> &'static str {
@@ -80,6 +104,8 @@ impl MenuTab {
             MenuTab::Files => "completion-tab-files",
             MenuTab::Notes => "completion-tab-notes",
             MenuTab::Sprint => "completion-tab-sprint",
+            MenuTab::Browser => "completion-tab-browser",
+            MenuTab::Terminals => "completion-tab-terminals",
         }
     }
     /// What an empty list says.
@@ -88,6 +114,8 @@ impl MenuTab {
             MenuTab::Skills => "No skills are installed for this project",
             MenuTab::Notes => "No matching notes",
             MenuTab::Sprint => "No matching cards in the sprint",
+            MenuTab::Browser => "No matching browser tabs",
+            MenuTab::Terminals => "No matching terminals",
             MenuTab::Commands | MenuTab::Files => "No matches",
         }
     }
@@ -109,7 +137,9 @@ impl Choice {
                         crate::sprint_board::provider_icon(provider)
                     } else if self.insertion.starts_with("@note/") {
                         "note"
-                    } else if self.command {
+                    } else if self.insertion.starts_with("@browser:") {
+                        "globe"
+                    } else if self.command || self.insertion.starts_with("@terminal:") {
                         "terminal"
                     } else {
                         "sparkles"
@@ -128,6 +158,11 @@ impl Choice {
 }
 pub(crate) struct Completion {
     input: Entity<input::Input>,
+    /// Lists the browser tabs and terminals the chat can mention.
+    open_source: Option<open_mentions::Source>,
+    open: Vec<OpenMention>,
+    /// What the draft has named, kept after its tab closes.
+    mentioned: Vec<OpenMention>,
     store: Option<crate::runtime::Database>,
     notes: Vec<socode_core::notes::Note>,
     cwd: String,
@@ -194,6 +229,11 @@ pub(crate) struct Completion {
 impl EventEmitter<ModePicked> for Completion {}
 /// Composer.tsx's `buildMentionIndex`: a name is a label only when it is
 /// unique and needs no quoting.
+/// Keeps `mention` in `list`, in place of an older one of its token.
+fn remember(list: &mut Vec<OpenMention>, mention: OpenMention) {
+    list.retain(|old| old.token != mention.token);
+    list.push(mention);
+}
 fn short_mentions(files: &[ProjectFile]) -> std::collections::HashMap<String, String> {
     let mut counts = std::collections::HashMap::<&str, usize>::new();
     for file in files {
@@ -222,9 +262,15 @@ impl Drop for Completion {
 impl Completion {
     pub(crate) fn new(input: Entity<input::Input>, cwd: String, cx: &mut Context<Self>) -> Self {
         input.update(cx, |input, cx| input.enable_inline_commands(cx));
-        let observe = cx.observe(&input, |this, _, cx| this.sync(cx));
+        let observe = cx.observe(&input, |this, _, cx| {
+            this.refresh_open(cx);
+            this.sync(cx)
+        });
         Self {
             input,
+            open_source: None,
+            open: Vec::new(),
+            mentioned: Vec::new(),
             store: None,
             notes: Vec::new(),
             cwd,
@@ -286,6 +332,55 @@ impl Completion {
     pub(crate) fn with_store(mut self, store: crate::runtime::Database) -> Self {
         self.store = Some(store);
         self
+    }
+    pub(crate) fn set_open_source(&mut self, source: open_mentions::Source) {
+        self.open_source = Some(source);
+    }
+    /// Reads what is open again. It reads the window's shell, so only from
+    /// an event of the composer's own, never while the shell is updating.
+    fn refresh_open(&mut self, cx: &mut Context<Self>) {
+        let content = self.input.read(cx).content.clone();
+        if !content.contains('@') {
+            return;
+        }
+        let Some(source) = self.open_source.clone() else {
+            return;
+        };
+        self.open = source(cx);
+        for mention in &self.open {
+            if content.contains(&mention.token) {
+                remember(&mut self.mentioned, mention.clone());
+            }
+        }
+    }
+    /// Puts a dragged tab, terminal or card in the draft at the caret.
+    pub(crate) fn mention(
+        &mut self,
+        mention: OpenMention,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let token = mention.token.clone();
+        remember(&mut self.mentioned, mention);
+        self.input
+            .update(cx, |input, cx| input.insert_mention(&token, window, cx));
+        self.highlight(cx);
+        window.focus(&self.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+    /// [`Self::mention`] for the browser tab of `pane`.
+    pub(crate) fn mention_page(&mut self, pane: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open_source.clone().map(|source| source(cx));
+        let page = open.into_iter().flatten().find(|mention| {
+            matches!(mention.target, open_mentions::Target::Page { pane: p, .. } if p == pane)
+        });
+        if let Some(page) = page {
+            self.mention(page, window, cx);
+        }
+    }
+    /// The composer's box in the window, once drawn.
+    pub(crate) fn composer_bounds(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.composer_anchor.get()
     }
     /// Growing document fields anchor suggestions beside the visible caret.
     pub(crate) fn inline_field(mut self) -> Self {
@@ -595,7 +690,17 @@ impl Completion {
         }
         cx.notify();
     }
-    pub(crate) fn prepare_prompt(&self, text: &str) -> String {
+    pub(crate) fn prepare_prompt(&self, text: &str, cx: &App) -> String {
+        let prepared = self.prepare_context(text);
+        // Last: a terminal's output is never searched for notes or servers.
+        let in_sprint = |mention: &OpenMention| {
+            (self.sprint_cards.iter().flat_map(|(_, cards)| cards))
+                .any(|card| mention.token.strip_prefix("@sprint/") == Some(card.id.as_str()))
+        };
+        let mentions = self.mentioned.iter().filter(|m| !in_sprint(m));
+        open_mentions::describe(text, prepared, mentions, cx)
+    }
+    fn prepare_context(&self, text: &str) -> String {
         let text = self.expand_mentions(text);
         let text = self.with_sprint_cards(&text);
         let text = socode_core::provider::native_prompt(self.provider, &text);
@@ -902,7 +1007,16 @@ impl Completion {
         .detach();
     }
     fn highlight(&self, cx: &mut Context<Self>) {
-        let ranges = composer::highlight_ranges(&self.input.read(cx).content, &self.known);
+        let content = self.input.read(cx).content.clone();
+        let mut ranges = composer::highlight_ranges(&content, &self.known);
+        if !self.mentioned.is_empty() {
+            let named = (self.mentioned.iter())
+                .map(|mention| mention.token.clone())
+                .filter(|token| !self.known.contains(token))
+                .collect();
+            ranges.extend(composer::highlight_ranges(&content, &named));
+            ranges.sort_by_key(|range| range.start);
+        }
         self.input
             .update(cx, |input, cx| input.highlight_composer_tokens(ranges, cx));
     }
@@ -1027,9 +1141,9 @@ impl Completion {
         self.active = self.active.min(self.choices.len().saturating_sub(1));
         self.scroll.scroll_to_item(self.row_index(self.active));
     }
-    /// The `@` menu: project files, notes and, when the project has a sprint
-    /// board, its sprint's cards, each in its own tab. `note/` and `sprint/`
-    /// pick theirs; otherwise the files show unless the user chose a tab.
+    /// The `@` menu: project files, notes and, when there are any, the
+    /// sprint's cards, the open browser tabs and the terminals, each in its
+    /// own tab. `note/`, `sprint/`, `browser:` and `terminal:` pick theirs; otherwise the files show unless the user chose a tab.
     fn rank_mention(&mut self, query: &str) {
         let files: Vec<Choice> = composer::rank_files(&self.files, query, 60)
             .into_iter()
@@ -1126,11 +1240,23 @@ impl Completion {
         if let Some(cards) = &cards {
             counts.push((MenuTab::Sprint, cards.len()));
         }
+        let pages = self.open_choices(open_mentions::PAGE, query);
+        if let Some(pages) = &pages {
+            counts.push((MenuTab::Browser, pages.len()));
+        }
+        let terminals = self.open_choices(open_mentions::TERMINAL, query);
+        if let Some(terminals) = &terminals {
+            counts.push((MenuTab::Terminals, terminals.len()));
+        }
         let shown = |tab: MenuTab| counts.iter().any(|(t, _)| *t == tab);
         if query.starts_with("note/") {
             self.tab = MenuTab::Notes;
         } else if query.starts_with("sprint/") && shown(MenuTab::Sprint) {
             self.tab = MenuTab::Sprint;
+        } else if query.starts_with(open_mentions::PAGE) && shown(MenuTab::Browser) {
+            self.tab = MenuTab::Browser;
+        } else if query.starts_with(open_mentions::TERMINAL) && shown(MenuTab::Terminals) {
+            self.tab = MenuTab::Terminals;
         } else if !self.tab_pinned || !shown(self.tab) {
             // An empty list gives way to the first with matches.
             self.tab = (counts.iter())
@@ -1141,8 +1267,27 @@ impl Completion {
         self.choices = match self.tab {
             MenuTab::Notes => notes,
             MenuTab::Sprint => cards.unwrap_or_default(),
+            MenuTab::Browser => pages.unwrap_or_default(),
+            MenuTab::Terminals => terminals.unwrap_or_default(),
             _ => files,
         };
+    }
+    /// The open tabs whose tokens start with `kind`, best match first;
+    /// `None` when none are open.
+    fn open_choices(&self, kind: &str, query: &str) -> Option<Vec<Choice>> {
+        let query = query.strip_prefix(kind).unwrap_or(query);
+        let of_kind = |m: &&OpenMention| m.token[1..].starts_with(kind);
+        self.open.iter().find(of_kind)?;
+        let mut ranked: Vec<_> = (self.open.iter().filter(of_kind))
+            .filter_map(|mention| {
+                let title = composer::score(query, &mention.title).map(|s| s + 200);
+                let token = composer::score(query, &mention.token[1 + kind.len()..]);
+                let detail = composer::score(query, &mention.detail());
+                title.or(token).or(detail).map(|score| (score, mention))
+            })
+            .collect();
+        ranked.sort_by(|(a, _), (b, _)| b.cmp(a));
+        Some(ranked.iter().map(|(_, m)| Choice::open(m)).collect())
     }
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if !self.choices.is_empty() {
@@ -1491,6 +1636,9 @@ impl Completion {
                 None => format!("{} ", choice.insertion),
             }
         };
+        if let Some(open) = (self.open.iter()).find(|m| m.token == choice.insertion) {
+            remember(&mut self.mentioned, open.clone());
+        }
         let mut range = token.range;
         if self.input.read(cx).content[range.end..].starts_with(' ') {
             range.end += 1;
@@ -1771,7 +1919,7 @@ impl Render for Completion {
                 .as_ref()
                 .is_some_and(|t| t.trigger == Trigger::Mention)
             {
-                "FILES & NOTES"
+                "MENTION"
             } else {
                 "COMMANDS & SKILLS"
             };
@@ -2265,17 +2413,23 @@ mod tests {
                 view.pick(0, window, cx);
                 assert_eq!(view.input.read(cx).content, "@mcp/docs ");
                 assert!(
-                    view.prepare_prompt("Use @mcp/docs.")
+                    view.prepare_prompt("Use @mcp/docs.", cx)
                         .starts_with("MCP context: Use the configured server ")
                 );
                 assert_eq!(
-                    view.prepare_prompt("Use @mcp/docs-extra"),
+                    view.prepare_prompt("Use @mcp/docs-extra", cx),
                     "Use @mcp/docs-extra"
                 );
-                assert_eq!(view.prepare_prompt("Ordinary request"), "Ordinary request");
-                assert_eq!(view.prepare_prompt("> Use @mcp/docs"), "> Use @mcp/docs");
                 assert_eq!(
-                    view.prepare_prompt("Quote:\n  > @mcp/docs\nOrdinary request"),
+                    view.prepare_prompt("Ordinary request", cx),
+                    "Ordinary request"
+                );
+                assert_eq!(
+                    view.prepare_prompt("> Use @mcp/docs", cx),
+                    "> Use @mcp/docs"
+                );
+                assert_eq!(
+                    view.prepare_prompt("Quote:\n  > @mcp/docs\nOrdinary request", cx),
                     "Quote:\n  > @mcp/docs\nOrdinary request"
                 );
             })
@@ -2333,7 +2487,7 @@ mod tests {
                 assert!(view.mcp_panel.is_none());
                 assert_eq!(view.input.read(cx).content, "Draw a logo @mcp/recraft ");
                 assert!(
-                    view.prepare_prompt("Draw a logo @mcp/recraft ")
+                    view.prepare_prompt("Draw a logo @mcp/recraft ", cx)
                         .starts_with("MCP context: Use the configured server \"recraft\"")
                 );
                 // Sending `/mcp` on its own opens the panel too.
@@ -2581,6 +2735,58 @@ mod tests {
                     .map(|(t, _)| *t)
                     .collect();
                 assert_eq!(tabs, [MenuTab::Files, MenuTab::Notes]);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn open_tabs_and_terminals_have_their_own_menu_tabs(cx: &mut TestAppContext) {
+        let window = window(cx);
+        let terminal = cx.update(|cx| {
+            cx.new(|cx| crate::terminal::Terminal::new("/not-a-real-project".into(), cx))
+        });
+        let shell = cx.update(|cx| OpenMention::terminal(&terminal, None, cx));
+        let page = OpenMention::page(-3, "Docs".into(), "https://a.test/".into(), true);
+        let (listed, token) = (vec![page, shell.clone()], shell.token.clone());
+        window
+            .update(cx, |view, _, cx| {
+                view.set_open_source(std::rc::Rc::new(move |_| listed.clone()));
+                view.input
+                    .update(cx, |input, cx| input.set_text("@".to_owned(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, window, cx| {
+                let counts = view.tab_counts.clone().unwrap();
+                assert!(counts.contains(&(MenuTab::Browser, 1)), "{counts:?}");
+                assert!(counts.contains(&(MenuTab::Terminals, 1)), "{counts:?}");
+                view.show_tab(MenuTab::Browser, cx);
+                assert_eq!(view.choices[0].label, "Docs");
+                view.pick(0, window, cx);
+                assert_eq!(view.input.read(cx).content.as_str(), "@browser:a.test-3 ");
+                let sent = view.prepare_prompt("Read @browser:a.test-3", cx);
+                assert!(sent.contains("page id -3"), "{sent}");
+                assert!(!sent.contains(&token), "only what is named: {sent}");
+                // A dropped terminal joins the draft and is described too.
+                view.mention(shell.clone(), window, cx);
+                let draft = view.input.read(cx).content.to_string();
+                assert_eq!(draft, format!("@browser:a.test-3 {token} "));
+                let sent = view.prepare_prompt(&draft, cx);
+                assert!(sent.contains(&format!("- {token}: terminal")), "{sent}");
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |view, _, cx| {
+                assert_eq!(
+                    composer::highlight_ranges(
+                        &view.input.read(cx).content,
+                        &view.mentioned.iter().map(|m| m.token.clone()).collect(),
+                    )
+                    .len(),
+                    2
+                );
             })
             .unwrap();
     }

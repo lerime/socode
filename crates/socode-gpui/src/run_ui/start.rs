@@ -404,6 +404,14 @@ pub(crate) fn tab_of(id: RunId, cx: &App) -> Option<DockTabHandle> {
     (live.run.read(cx).is_open()).then(|| DockTabHandle::of_run(&live.run, cx))
 }
 
+/// The run whose tab `terminal` is.
+pub(crate) fn run_of(terminal: gpui::EntityId, cx: &App) -> Option<RunId> {
+    let state = cx.try_global::<State>()?;
+    (state.live.iter())
+        .find(|live| live.run.read(cx).terminal().entity_id() == terminal)
+        .map(|live| live.id)
+}
+
 /// What the lists call the agent session that started a run.
 pub(crate) fn agent_name(session: i64, cx: &App) -> SharedString {
     cx.try_global::<State>()

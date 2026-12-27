@@ -70,9 +70,11 @@ mod live_agents;
 mod memory_sources;
 pub(crate) mod modes;
 mod modes_ui;
+pub(crate) use modes_ui::{DraggedBrowsePage, DraggedBrowseTab};
 mod mono_panes;
 pub(crate) mod monos;
 mod new_chat_choice;
+mod open_mentions;
 mod plugins_footer;
 pub(crate) use new_chat_choice::resolve as resolve_new_chat_choice;
 #[cfg(test)]
@@ -1743,6 +1745,7 @@ impl Shell {
                 transcript.apply_preferences(&self.workspace.preferences, cx)
             });
         });
+        self.offer_open_mentions(id, &view, cx);
         self.observations.push(cx.subscribe(
             &view,
             |this, _, _: &crate::conversation::SubagentsChanged, cx| {
@@ -3215,7 +3218,7 @@ impl Shell {
                         cx.listener(move |this, _, window, cx| this.focus_pane(id, window, cx)),
                     )
                     .child(content)
-                    .children(self.drop_hint(id))
+                    .children(self.drop_hint(id, cx))
                     .into_any_element(),
             );
         }
@@ -3330,8 +3333,11 @@ impl Shell {
     }
     /// PaneDropHint: half the pane washed toward the edge it will take, or
     /// the whole body ringed when the drop joins its group.
-    fn drop_hint(&self, id: i64) -> Option<AnyElement> {
+    fn drop_hint(&self, id: i64, cx: &App) -> Option<AnyElement> {
         let (over, group) = self.drop_preview();
+        if group == Some(GroupDrop::Chat(id)) {
+            return self.chat_drop_hint(id, cx);
+        }
         if group == Some(GroupDrop::Center(id)) {
             let top = self.strip_height();
             return Some(

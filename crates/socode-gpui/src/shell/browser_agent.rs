@@ -126,7 +126,7 @@ impl Shell {
 
     /// The browser panes `scope` may use, oldest first. The Copilot's
     /// session also has Browser mode's own tabs.
-    fn agent_pages(&self, scope: &Scope) -> Vec<i64> {
+    pub(super) fn agent_pages(&self, scope: &Scope) -> Vec<i64> {
         let copilot = self.is_browse_copilot(scope.session);
         let mut panes: Vec<i64> = (self.workspace.browser_panes.iter())
             .filter(|(pane, state)| {

@@ -1,5 +1,8 @@
 use super::*;
 use crate::explorer::DraggedFile;
+use crate::open_mentions::OpenMention;
+use crate::shell::{DraggedBrowsePage, DraggedBrowseTab};
+use crate::sprint_board::DraggedCard;
 use crate::transcript::find;
 use gpui::ExternalPaths;
 
@@ -49,6 +52,21 @@ impl Conversation {
                     this.set_file_drag(event.bounds.contains(&event.event.position), cx);
                 },
             ))
+            .on_drag_move::<DraggedBrowseTab>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<DraggedBrowseTab>, _, cx| {
+                    this.set_file_drag(event.bounds.contains(&event.event.position), cx);
+                },
+            ))
+            .on_drag_move::<DraggedBrowsePage>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<DraggedBrowsePage>, _, cx| {
+                    this.set_file_drag(event.bounds.contains(&event.event.position), cx);
+                },
+            ))
+            .on_drag_move::<DraggedCard>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<DraggedCard>, _, cx| {
+                    this.set_file_drag(event.bounds.contains(&event.event.position), cx);
+                },
+            ))
             .on_file_drop_exit(cx.listener(|this, _, _, cx| this.set_file_drag(false, cx)))
             .on_mouse_exit(cx.listener(|this, _, _, cx| this.set_file_drag(false, cx)))
             .on_mouse_up(
@@ -80,6 +98,48 @@ impl Conversation {
                 this.add_attachments(vec![file.path.clone()], cx);
                 window.focus(&this.input.focus_handle(cx), cx);
             }))
+            .on_drop(cx.listener(|this, tab: &DraggedBrowseTab, window, cx| {
+                this.drop_page(tab.pane, window, cx)
+            }))
+            .on_drop(cx.listener(|this, page: &DraggedBrowsePage, window, cx| {
+                this.drop_page(page.pane, window, cx)
+            }))
+            .on_drop(cx.listener(|this, card: &DraggedCard, window, cx| {
+                this.set_file_drag(false, cx);
+                this.mention_open(OpenMention::card(&card.id, &card.title), window, cx);
+            }))
+    }
+
+    fn drop_page(&mut self, pane: i64, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.set_file_drag(false, cx);
+        self.completion.update(cx, |completion, cx| {
+            completion.mention_page(pane, window, cx)
+        });
+    }
+
+    /// Names an open tab, a terminal or a card in the draft.
+    pub(crate) fn mention_open(
+        &mut self,
+        mention: OpenMention,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion
+            .update(cx, |completion, cx| completion.mention(mention, window, cx));
+    }
+
+    pub(crate) fn set_open_source(
+        &mut self,
+        source: crate::open_mentions::Source,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion
+            .update(cx, |completion, _| completion.set_open_source(source));
+    }
+
+    pub(crate) fn composer_bounds(&self, cx: &gpui::App) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.completion.read(cx).composer_bounds()
     }
 
     fn set_file_drag(&mut self, over: bool, cx: &mut Context<Self>) {
@@ -101,7 +161,7 @@ impl Conversation {
                 .justify_center()
                 .text_size(px(12.))
                 .text_color(content(0.7))
-                .child("Drop files or folders to attach")
+                .child("Drop to add to the message")
                 .into_any_element()
         })
     }

@@ -738,6 +738,15 @@ impl MySprint {
             .flex()
             .flex_col()
             .gap_1()
+            .on_drag(
+                super::DraggedCard {
+                    id: id.clone(),
+                    title: card.title.clone(),
+                    from_backlog: false,
+                    width: px(260.),
+                },
+                |card, _, _, cx| cx.new(|_| card.clone()),
+            )
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.open_detail(open_id.clone(), window, cx)
             }))

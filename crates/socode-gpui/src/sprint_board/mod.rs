@@ -55,6 +55,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use card::DraggedCard;
 pub(crate) use model::SprintPrefs;
 use model::{Filters, LaneLayout, PickedBoard};
 

@@ -224,7 +224,7 @@ impl Conversation {
             {
                 return false;
             }
-            let prepared = self.completion.read(cx).prepare_prompt(&message.text);
+            let prepared = self.completion.read(cx).prepare_prompt(&message.text, cx);
             let steer = socode_core::follow_up::Message {
                 id: message.id.clone(),
                 text: message.text.clone(),
