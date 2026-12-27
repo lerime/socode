@@ -1765,11 +1765,7 @@ impl MemoryPanel {
                 )
             })
             .children(groups.iter().filter_map(|(group, title, kind)| {
-                let targets: Vec<&disk_usage::Target> = report
-                    .targets
-                    .iter()
-                    .filter(|t| t.group == *group)
-                    .collect();
+                let targets = report.largest_first(*group);
                 if targets.is_empty() {
                     return None;
                 }

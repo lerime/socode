@@ -89,6 +89,13 @@ impl Report {
     pub fn total(&self) -> u64 {
         self.targets.iter().filter_map(|t| t.size).sum()
     }
+
+    /// A group's rows, the largest first and the unmeasured ones last.
+    pub fn largest_first(&self, group: Group) -> Vec<&Target> {
+        let mut rows: Vec<&Target> = self.targets.iter().filter(|t| t.group == group).collect();
+        rows.sort_by_key(|t| std::cmp::Reverse(t.size));
+        rows
+    }
 }
 
 /// Where [`scan`] is, given before each target is measured.
@@ -959,6 +966,23 @@ mod tests {
         };
         assert_eq!(report.freeable(), 15);
         assert_eq!(report.total(), 63);
+    }
+
+    #[test]
+    fn largest_first_sorts_one_group_and_puts_unmeasured_rows_last() {
+        let unmeasured = target(Group::SOCode, "x".into(), "", PathBuf::from("/x"), None);
+        let mut other = row(64, None);
+        other.group = Group::BuildOutput;
+        let report = Report {
+            scanned_at_ms: 1,
+            targets: vec![unmeasured, row(2, None), other, row(8, None), row(4, None)],
+        };
+        let sizes: Vec<_> = report
+            .largest_first(Group::SOCode)
+            .iter()
+            .map(|t| t.size)
+            .collect();
+        assert_eq!(sizes, [Some(8), Some(4), Some(2), None]);
     }
 
     #[test]
