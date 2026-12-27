@@ -184,6 +184,16 @@ impl Shell {
                 .is_some_and(|tab| !self.workspace.layout(tab).is_split())
     }
 
+    /// The visible tab of the group right of `visible`'s, which a browser
+    /// page `id` joins in Dev mode instead of covering `visible`.
+    pub(super) fn page_group_right(&self, id: i64, visible: i64) -> Option<i64> {
+        if !self.workspace.browser_panes.contains_key(&id) || self.browser_mode() {
+            return None;
+        }
+        let tab = self.workspace.tab_of(visible)?;
+        self.workspace.layout(tab).neighbor(visible, Edge::Right)
+    }
+
     /// Put `id`, which no tab holds, where the router says. False when its
     /// scope has no title tab yet, for the caller to open one.
     pub(super) fn place_new_tab(&mut self, id: i64, how: OpenIn, cx: &mut Context<Self>) -> bool {
@@ -197,6 +207,9 @@ impl Shell {
         let spot = match self.spot(&scope, editor, how, cx) {
             Spot::Group(visible) if how.group.is_none() && self.page_splits(id, visible) => {
                 Spot::Beside(visible)
+            }
+            Spot::Group(visible) if how.group.is_none() => {
+                Spot::Group(self.page_group_right(id, visible).unwrap_or(visible))
             }
             spot => spot,
         };

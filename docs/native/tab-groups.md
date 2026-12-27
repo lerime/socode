@@ -60,7 +60,8 @@ commits) decide dedup and placement:
    chat or terminal: they go to the group showing an editor, else one holding
    one, else a new group split to the right of the focused one. In Dev mode a
    new browser page splits to the right while the title tab has a single pane,
-   and joins the focused group once it has more; a page's popups stay in their
+   and once it has more joins the group right of the focused one (the focused
+   one when nothing is right of it), from a strip's `+` too; a page's popups stay in their
    opener's group. A page an agent opens waits hidden in its chat's group and
    follows the same rule once the agent shows it. The scope's first tab starts its title tab.
 3. **Preview.** A single click in the explorer, Changes, search results or
@@ -79,7 +80,7 @@ session marks with their working animation, `tab_label`).
 - Tabs: icon + title + close; a dirty dot for unsaved files; italic for a
   preview. Pinned tabs are icon-only plates at the start.
 - Trailing `+` (New Session, New Terminal, New Browser, Open File…) opens in
-  this group; `⋯` (Split Right, Split Down, Equalize Sizes, Close Group).
+  this group (a browser page: right of it, see Target group); `⋯` (Split Right, Split Down, Equalize Sizes, Close Group).
   Empty strip space drags the window; a double click there starts a session
   in this group.
 - A session that began outside the app is opened by its id (a UUID) from the

@@ -137,8 +137,8 @@ impl Shell {
     }
 
     /// A new page for the focused session's project: right of the only pane,
-    /// or a tab of the focused group once there are more (the router
-    /// decides). Without `url` its address field takes
+    /// or a tab of the group right of the focused one once there are more,
+    /// the focused one when it is the rightmost (the router decides). Without `url` its address field takes
     /// the keyboard.
     pub(super) fn new_browser_pane(
         &mut self,
@@ -591,11 +591,17 @@ mod tests {
                     leaf(session).split_pane(session, SplitDir::Right, first)
                 );
 
-                // With two panes, a page joins the focused one's group.
+                // With two panes, a page joins the right one's group,
+                // whichever has the focus.
                 shell.open(session, window, cx);
                 shell.new_browser_pane(Some("http://localhost:5173/".into()), window, cx);
+                let second = shell.workspace.active.unwrap();
+                assert_eq!(shell.workspace.group_tabs(session), [session]);
+                assert_eq!(shell.workspace.group_tabs(first), [first, second]);
+                shell.new_browser_pane(Some("http://localhost:5173/".into()), window, cx);
                 let page = shell.workspace.active.unwrap();
-                assert_eq!(shell.workspace.group_tabs(session), [session, page]);
+                assert_eq!(shell.workspace.group_tabs(session), [session]);
+                assert_eq!(shell.workspace.group_tabs(first), [first, second, page]);
                 assert_eq!(
                     shell.workspace.tab_of(page),
                     shell.workspace.tab_of(session)
@@ -613,15 +619,15 @@ mod tests {
                     cx,
                 );
                 let tabs = shell.workspace.group_tabs(page);
-                assert_eq!(tabs.len(), 3);
-                assert_eq!(tabs[..2], [session, page]);
-                let background = tabs[2];
+                assert_eq!(tabs.len(), 4);
+                assert_eq!(tabs[..3], [first, second, page]);
+                let background = tabs[3];
                 assert_eq!(shell.workspace.active, Some(page));
                 let shown = |shell: &super::super::Shell, pane| {
                     let tab = shell.workspace.tab_of(pane).unwrap();
                     shell.workspace.layout(tab).leaf_ids()
                 };
-                assert_eq!(shown(shell, page), [page, first]);
+                assert_eq!(shown(shell, page), [session, page]);
 
                 // One in front goes between the opener and that one, and is
                 // shown.
@@ -636,9 +642,9 @@ mod tests {
                 let front = shell.workspace.active.unwrap();
                 assert_eq!(
                     shell.workspace.group_tabs(page),
-                    [session, page, front, background]
+                    [first, second, page, front, background]
                 );
-                assert_eq!(shown(shell, front), [front, first]);
+                assert_eq!(shown(shell, front), [session, front]);
                 assert_eq!(
                     shell.workspace.browser_panes[&front].url,
                     "http://localhost:5173/b"

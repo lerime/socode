@@ -213,7 +213,8 @@ impl Shell {
     }
 
     /// Shows the page of `pane` (`browser_tab_show`): hidden behind the only
-    /// pane it splits to its right, else its tab becomes its group's shown
+    /// pane it splits to its right, hidden in its chat's group it moves to
+    /// the group right of it when there is one, else its tab becomes its group's shown
     /// one. The keyboard stays where it is while what had it
     /// is still on screen.
     pub(super) fn show_agent_browser_page(
@@ -241,6 +242,14 @@ impl Shell {
                 self.begin_pane_motion(leaves, cx);
             }
             self.fit_sidebar(cx);
+        } else if let Some(visible) = self.workspace.visible_of(pane)
+            && visible != pane
+            && let Some(chat) = (self.workspace.browser_panes.get(&pane)).and_then(|p| p.opened_by)
+            && self.workspace.group_tabs(pane).contains(&chat)
+            && let Some(right) = self.page_group_right(pane, visible)
+        {
+            self.workspace
+                .add_to_group(pane, right, Some(usize::MAX), false);
         }
         if !in_front {
             self.open_browser_pane(pane, window, cx);
@@ -1183,11 +1192,13 @@ mod tests {
                 shell.show_agent_browser_page(first, window, cx);
                 assert_eq!(shown(shell, session), [session, first]);
 
-                // Two panes already: a tab of the chat's group.
+                // Two panes already: a tab of the right one's group.
                 let second = open(shell, session, cx);
                 shell.show_agent_browser_page(second, window, cx);
-                assert_eq!(shown(shell, second), [second, first]);
-                assert_eq!(shell.workspace.group_tabs(second), [session, second]);
+                assert_eq!(shown(shell, second), [session, second]);
+                assert_eq!(shell.workspace.group_tabs(session), [session]);
+                assert_eq!(shell.workspace.group_tabs(second), [first, second]);
+                assert_eq!(shell.workspace.active, Some(session), "the chat keeps it");
 
                 // A page of a title tab that is not in front splits there.
                 shell.open(other, window, cx);
