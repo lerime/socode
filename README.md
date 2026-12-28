@@ -24,8 +24,6 @@ Claude Code, Codex, Cursor, Grok Build, OpenCode, Antigravity, Pi, omp, fx,
 Hermes Agent and Devin. If they are installed and signed in, SOCode can run
 them. Tabs are sessions; the composer is the input. SOCode does not sell tokens.
 
-SOCode is a fork of [MonoCode](https://github.com/hardbeat920/monocode) and is
-developed independently from it.
 
 ## Features
 
@@ -109,6 +107,8 @@ Thanks to everyone who has contributed:
 </a>
 
 ## Origin and license
+SOCode is a fork of [MonoCode](https://github.com/hardbeat920/monocode) and is
+developed independently from it.
 
 SOCode is licensed under the [Apache License 2.0](LICENSE). Provider names and logos are trademarks of their owners; SOCode is not
 affiliated with them. See [NOTICE](NOTICE).
