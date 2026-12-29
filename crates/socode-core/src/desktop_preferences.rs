@@ -465,10 +465,22 @@ fn project_path(path: &str) -> bool {
         && crate::accounts::home().is_none_or(|home| Path::new(&path) != home)
 }
 fn merge_projects(old: Option<&Value>, current: &Value, source: &Value) -> Value {
-    let Some(old) = old.and_then(Value::as_array) else {
-        return source.clone();
-    };
     let current = current.as_array().cloned().unwrap_or_default();
+    let Some(old) = old.and_then(Value::as_array) else {
+        // Never merged before: nothing tells which side is stale, so the
+        // native list stays and the desktop one only adds to it. The old app
+        // may have been opened for the first time long after SOCode was.
+        let mut merged: Vec<Value> = current
+            .into_iter()
+            .filter(|path| path.as_str().is_some_and(project_path))
+            .collect();
+        for path in source.as_array().into_iter().flatten() {
+            if !merged.contains(path) {
+                merged.push(path.clone());
+            }
+        }
+        return Value::Array(merged);
+    };
     // An unchanged desktop list keeps the native order the user arranged.
     if Some(old) == source.as_array() {
         return Value::Array(
@@ -550,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_preferences_replace_stale_sidecar_projects_and_appearance() {
+    fn first_merge_keeps_native_projects_and_takes_desktop_appearance() {
         let preferences = prefs(&[
             (
                 "monocode.recentProjects",
@@ -582,10 +594,10 @@ mod tests {
         preferences.apply_workspace(&mut workspace);
         assert_eq!(
             workspace["projects"],
-            json!(["/code/agent-terminal", "/code/noodle"])
+            json!(["/tmp/mono", "/code/agent-terminal", "/code/noodle"])
         );
-        assert_eq!(workspace["project"], "/code/agent-terminal");
-        assert!(workspace["active"].is_null());
+        assert_eq!(workspace["project"], "/tmp/mono");
+        assert_eq!(workspace["active"], 123);
         assert_eq!(
             workspace["project_appearance"]["/code/agent-terminal"]["name"],
             "SOCode"
@@ -598,6 +610,26 @@ mod tests {
             workspace["project_appearance"]["/code/agent-terminal"]["background"]["path"],
             "/background.png"
         );
+    }
+
+    #[test]
+    fn opening_the_old_app_later_does_not_replace_the_project_list() {
+        let mut workspace =
+            json!({"projects":["/code/a","/code/b"],"project":"/code/b","active":7});
+        // No desktop list yet, so no baseline of it is recorded.
+        prefs(&[]).apply_workspace(&mut workspace);
+        let old_app = prefs(&[("monocode.recentProjects", json!([{"path":"/code/other"}]))]);
+        old_app.apply_workspace(&mut workspace);
+        assert_eq!(
+            workspace["projects"],
+            json!(["/code/a", "/code/b", "/code/other"])
+        );
+        assert_eq!(workspace["project"], "/code/b");
+        assert_eq!(workspace["active"], 7);
+        // Removing the added project holds on the next start.
+        workspace["projects"] = json!(["/code/a", "/code/b"]);
+        old_app.apply_workspace(&mut workspace);
+        assert_eq!(workspace["projects"], json!(["/code/a", "/code/b"]));
     }
 
     #[test]
