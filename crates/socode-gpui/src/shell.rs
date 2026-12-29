@@ -875,6 +875,9 @@ pub(crate) struct Shell {
     /// collapsed so a spawning subagent cannot shift the rail; a reload
     /// folds them again.
     expanded_subagents: HashSet<i64>,
+    /// Sessions whose started sessions the tree folds away. These lists start
+    /// open, and a reload opens them again.
+    folded_started: HashSet<i64>,
     /// The tree's subagent spinners, by subagent id.
     subagent_marks: HashMap<String, Entity<SessionMark>>,
     tab_marks: HashMap<i64, Entity<SessionMark>>,
@@ -1390,6 +1393,7 @@ impl Shell {
             history_clock: 0,
             session_marks: HashMap::new(),
             expanded_subagents: HashSet::new(),
+            folded_started: HashSet::new(),
             subagent_marks: HashMap::new(),
             tab_marks: HashMap::new(),
             live_marks: HashMap::new(),
