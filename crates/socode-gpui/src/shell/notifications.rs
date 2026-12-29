@@ -65,8 +65,15 @@ impl State {
     pub(super) fn new(workspace: &Workspace, cx: &mut Context<Shell>) -> Self {
         Self {
             region: AnchorSlot::default(),
-            harness: cx
-                .new(|cx| HarnessUpdates::new(workspace.preferences.hidden_providers.clone(), cx)),
+            harness: cx.new(|cx| {
+                let prefs = &workspace.preferences;
+                HarnessUpdates::new(
+                    prefs.check_harness_updates,
+                    prefs.hidden_providers.clone(),
+                    prefs.harness_updates_unavailable.clone(),
+                    cx,
+                )
+            }),
             approvals: cx.new(|_| ApprovalNotices::default()),
             reminders: cx.new(|_| reminders::View::default()),
             file_error: cx.new(|_| FileActionError::new()),
@@ -165,6 +172,12 @@ impl Shell {
                         }
                     }
                     this.sync_settings(cx);
+                }
+                if let HarnessUpdatesEvent::Unavailable(kind, latest) = event {
+                    (this.workspace.preferences.harness_updates_unavailable)
+                        .insert(kind.id().into(), latest.clone());
+                    this.sync_settings(cx);
+                    this.persist(cx);
                 }
                 this.harness_updates_changed(cx);
             },
@@ -945,6 +958,7 @@ impl Shell {
             state.chats_imported.read(cx).is_visible(),
             state.database_sent.read(cx).is_visible(),
             state.browser_grab.read(cx).is_visible(),
+            state.harness.read(cx).card_visible(),
             crate::app_update::entity(cx).is_some_and(|update| update.read(cx).is_visible()),
         ];
         worktrees
@@ -961,10 +975,12 @@ impl Shell {
         let file_error = (self.notification_state.file_error.read(cx).message()).map(str::to_owned);
         let reminder_error = self.notification_state.reminder_error.clone();
         let worktree_errors = (self.pending_worktrees.iter()).filter_map(|p| p.error.clone());
+        let harness_errors = self.notification_state.harness.read(cx).card_errors();
         let errors: Vec<String> = [self.error.clone(), mono_error, file_error, reminder_error]
             .into_iter()
             .flatten()
             .chain(worktree_errors)
+            .chain(harness_errors)
             .collect();
         let state = &mut self.notification_state;
         if unfolds(
@@ -1066,6 +1082,9 @@ impl Shell {
                         .max_w_full()
                         .child(state.approvals.clone()),
                 )
+            })
+            .when(state.harness.read(cx).card_visible(), |stack| {
+                stack.child(state.harness.clone())
             })
             .when_some(
                 crate::app_update::entity(cx).filter(|update| update.read(cx).is_visible()),
@@ -1550,6 +1569,28 @@ mod tests {
             .update(visual, |shell, _, cx| {
                 assert!(shell.error.is_none());
                 assert!(!shell.notification_state.file_error.read(cx).is_visible());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_version_an_updater_cannot_deliver_is_kept(cx: &mut TestAppContext) {
+        let (window, _, _) = crate::shell::tests::window(cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.notification_state.harness.update(cx, |_, cx| {
+                    cx.emit(HarnessUpdatesEvent::Unavailable(
+                        Kind::Claude,
+                        "2.1.358".into(),
+                    ))
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                let kept = &shell.workspace.preferences.harness_updates_unavailable;
+                assert_eq!(kept.get("claude").map(String::as_str), Some("2.1.358"));
             })
             .unwrap();
     }
