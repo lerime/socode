@@ -1020,6 +1020,31 @@ mod tests {
             .unwrap();
     }
 
+    #[gpui::test]
+    fn a_sub_session_works_in_its_parents_worktree(cx: &mut TestAppContext) {
+        let (f, mut visual) = fixture(cx);
+        let visual = &mut visual;
+        expand(&f, visual, &[f.managed.as_str()]);
+        for (parent, copy) in [(f.in_worktree, &f.managed), (f.direct, &f.main)] {
+            f.window
+                .update(visual, |shell, window, cx| {
+                    shell.new_sub_session(parent, window, cx)
+                })
+                .unwrap();
+            visual.run_until_parked();
+            f.window
+                .update(visual, |shell, _, cx| {
+                    let child = shell.workspace.active.unwrap();
+                    assert_eq!(shell.started_by.get(&child), Some(&parent));
+                    assert_eq!(
+                        path_key(shell.session_working_copy(child, cx)),
+                        path_key(copy)
+                    );
+                })
+                .unwrap();
+        }
+    }
+
     fn loads(f: &Fixture, visual: &mut VisualTestContext) -> usize {
         f.window
             .update(visual, |shell, _, _| shell.rail_worktrees.loads)

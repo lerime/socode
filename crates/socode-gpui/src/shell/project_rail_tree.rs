@@ -1666,6 +1666,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_menu_starts_a_sub_session_in_the_parents_project(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (window, parent, shown) = window(cx);
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        tree(window, visual, &[OTHER]);
+        let offered = |visual: &mut VisualTestContext, id| {
+            window
+                .update(visual, |shell, _, cx| {
+                    shell.session_menu_items(id, cx).iter().any(|item| {
+                        matches!(item, MenuItem::Action(action) if action.id == "new-sub-session")
+                    })
+                })
+                .unwrap()
+        };
+        assert!(offered(visual, parent));
+        assert!(
+            !offered(visual, shown),
+            "a blank chat has no row to nest under"
+        );
+        window
+            .update(visual, |shell, window, cx| {
+                assert_ne!(shell.workspace.project, OTHER);
+                shell.run_menu(
+                    MenuTarget::Session(parent),
+                    "new-sub-session",
+                    None,
+                    window,
+                    cx,
+                );
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let child = window
+            .update(visual, |shell, _, cx| {
+                let child = shell.workspace.active.unwrap();
+                assert_ne!(child, parent);
+                assert_eq!(shell.workspace.project, OTHER);
+                assert!(shell.blank_chat(child, cx), "nothing is sent for the user");
+                let saved = locked(&shell.store).unwrap().started_links().unwrap();
+                assert_eq!(saved.get(&child), Some(&parent));
+                child
+            })
+            .unwrap();
+        assert_eq!(listed(window, visual), [(parent, false)]);
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.sessions[&child].clone();
+                view.update(cx, |view, _| view.summary.has_messages = true);
+                shell
+                    .session_summaries
+                    .get_mut(&child)
+                    .unwrap()
+                    .has_messages = true;
+                shell.invalidate_chrome(cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert_eq!(listed(window, visual), [(parent, false), (child, true)]);
+    }
+
+    #[gpui::test]
     fn a_pin_or_a_parent_put_away_lists_a_started_session_on_its_own(cx: &mut TestAppContext) {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, parent, _) = window(cx);

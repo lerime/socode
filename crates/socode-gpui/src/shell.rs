@@ -784,6 +784,13 @@ struct ReplaceOpen {
     restore: Option<FocusHandle>,
     _events: Subscription,
 }
+/// Where a new session goes besides its project.
+#[derive(Default)]
+struct NewSessionPlace {
+    folder: Option<String>,
+    /// The session it is a sub-session of.
+    parent: Option<i64>,
+}
 
 pub(crate) struct Shell {
     monos: Option<Entity<crate::monos::Monos>>,
@@ -5578,6 +5585,8 @@ impl Shell {
                     == socode_core::files::path_key(self.working_copy())
                 && !s.summary.archived
                 && self.blank_chat(*id, cx)
+                // Its first message would list it under its parent.
+                && !self.started_by.contains_key(id)
                 && !self.workspace.is_open(*id)
                 && self
                     .workspace
@@ -5656,14 +5665,37 @@ impl Shell {
         in_selected_checkout: bool,
         cx: &mut Context<Self>,
     ) {
-        self.create_session_resuming(
-            choice,
-            only_if_empty,
+        let place = NewSessionPlace {
             folder,
-            in_selected_checkout,
-            None,
-            cx,
-        );
+            parent: None,
+        };
+        self.create_session_resuming(choice, only_if_empty, place, in_selected_checkout, None, cx);
+    }
+    /// "New sub-session": a blank chat in the checkout `parent` is listed in,
+    /// listed under it once it has its first message.
+    pub(super) fn new_sub_session(
+        &mut self,
+        parent: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.session_metadata(parent, cx).summary.cwd.clone();
+        if self.workspace.project != project {
+            self.select_project(project.clone(), window, cx);
+        }
+        if self.workspace.project != project {
+            return;
+        }
+        self.select_rail_session_worktree(parent, cx);
+        // A folder lists its sessions flat, so there the two are neighbors.
+        let folder = (self.groups.get(&project))
+            .and_then(|groups| groups.folder_of(parent))
+            .map(|folder| folder.id.clone());
+        let place = NewSessionPlace {
+            folder,
+            parent: Some(parent),
+        };
+        self.create_session_resuming(self.default_choice(), false, place, true, None, cx);
     }
     /// `create_session_target`, with the provider's own session the new
     /// chat's first turn resumes.
@@ -5671,11 +5703,12 @@ impl Shell {
         &mut self,
         choice: new_chat_choice::NewChatChoice,
         only_if_empty: bool,
-        folder: Option<String>,
+        place: NewSessionPlace,
         in_selected_checkout: bool,
         resume: Option<socode_core::store::ProviderSession>,
         cx: &mut Context<Self>,
     ) {
+        let NewSessionPlace { folder, parent } = place;
         let store = self.store.clone();
         let cwd = self.workspace.project.clone();
         // Only an explicit new chat gets here while asleep: placing a blank
@@ -5742,6 +5775,12 @@ impl Shell {
                             let project = cwd.clone();
                             this.store_write("save folders", cx, move |store| {
                                 store.save_groups(&project, &groups)
+                            });
+                        }
+                        if let Some(parent) = parent {
+                            this.started_by.insert(id, parent);
+                            this.store_write("link the sub-session", cx, move |store| {
+                                store.save_started_link(id, parent)
                             });
                         }
                         if let Some(view) = this.sessions.get(&id) {
@@ -11957,9 +11996,9 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        // Pin → Rename → Copy session ID, open it, then skip the harness ID
-        // (this session has none) for the SOCode one.
-        cx.simulate_keystrokes(window.into(), "down down right down enter");
+        // New sub-session → Pin → Rename → Copy session ID, open it, then skip
+        // the harness ID (this session has none) for the SOCode one.
+        cx.simulate_keystrokes(window.into(), "down down down right down enter");
         cx.run_until_parked();
         window
             .update(cx, |shell, _, _| assert!(shell.menu.is_none()))
@@ -12021,7 +12060,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        cx.simulate_keystrokes(window.into(), "down down right down enter");
+        cx.simulate_keystrokes(window.into(), "down down down right down enter");
         cx.run_until_parked();
         let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
         assert_eq!(copied, Some(original));
