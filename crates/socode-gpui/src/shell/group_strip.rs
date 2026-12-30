@@ -806,12 +806,14 @@ impl Shell {
         let close = !pinned && (active || width >= TAB_CLOSE_MIN_WIDTH);
         let dirty = t.face.dirty;
         let title = t.face.title.clone();
-        let label = (id > 0)
+        let rename = (id > 0)
             .then(|| {
                 self.rename_field(id, session_groups::RenameHost::Tab, TITLE_TAB_TEXT_SIZE, cx)
             })
-            .flatten()
-            .unwrap_or_else(|| crate::tab_label::tab_label(title.clone()).into_any_element());
+            .flatten();
+        let renaming = rename.is_some();
+        let label =
+            rename.unwrap_or_else(|| crate::tab_label::tab_label(title.clone()).into_any_element());
         // The focused group's shown tab sits on a graphite plate.
         let lit = active && focused;
         let plate_top = ((height - TAB_PLATE_HEIGHT) / 2.).max(0.);
@@ -822,6 +824,8 @@ impl Shell {
             .group("group-tab")
             .role(Role::Tab)
             .aria_label(title.clone())
+            // A pinned tab draws no title to hover.
+            .when(pinned, |d| d.tooltip(tip(title.clone())))
             .aria_selected(active)
             .cursor_pointer()
             .w(px(width))
@@ -863,6 +867,9 @@ impl Shell {
                     .when(!pinned, |d| {
                         d.child(
                             div()
+                                .id(("group-tab-title", id as usize))
+                                .debug_selector(move || format!("group-tab-title-{id}"))
+                                .when(!renaming, |d| d.tooltip(tip(title.clone())))
                                 .flex_1()
                                 .min_w_0()
                                 .h(px(20.))
@@ -900,6 +907,7 @@ impl Shell {
                         .group("group-tab-close")
                         .role(Role::Button)
                         .aria_label(format!("Close {title}"))
+                        .tooltip(tip("Close Tab"))
                         .absolute()
                         .right(px(4.))
                         .top(px((height - 20.) / 2.))

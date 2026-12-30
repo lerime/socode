@@ -629,6 +629,8 @@ impl DetachedRoot {
                     .child(crate::tab_tile::mark_tile(&TAB_TILE, tile, mark))
                     .child(
                         div()
+                            .id(("detached-tab-title", id as usize))
+                            .tooltip(tip(title.clone()))
                             .flex_1()
                             .min_w_0()
                             .h(px(20.))
