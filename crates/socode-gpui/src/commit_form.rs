@@ -1189,6 +1189,16 @@ impl CommitForm {
 
     /// ⌘⌥A, ⌘⌥Z and Escape over a confirmation, on the selected files.
     /// Returns whether the key was used.
+    /// Escape on a confirmation that waits for an answer: takes it away.
+    /// False if none was open.
+    pub(crate) fn dismiss_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending.take().is_none() {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
     pub(crate) fn key(
         &mut self,
         surface: Surface,
@@ -1196,9 +1206,7 @@ impl CommitForm {
         cx: &mut Context<Self>,
     ) -> bool {
         let keys = &event.keystroke;
-        if keys.key == "escape" && self.pending.is_some() {
-            self.pending = None;
-            cx.notify();
+        if keys.key == "escape" && self.dismiss_pending(cx) {
             return true;
         }
         if !(keys.modifiers.secondary() && keys.modifiers.alt) {

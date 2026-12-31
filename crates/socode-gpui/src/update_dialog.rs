@@ -325,10 +325,16 @@ impl UpdateDialog {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" && !matches!(self.phase, Phase::Running) && !self.pushing
-        {
-            cx.emit(UpdateDialogEvent::Close);
+        if event.keystroke.key == "escape" {
+            self.escape(cx);
             cx.stop_propagation();
+        }
+    }
+
+    /// Escape closes the window, unless git is still at work.
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Running) && !self.pushing {
+            cx.emit(UpdateDialogEvent::Close);
         }
     }
 
@@ -831,6 +837,11 @@ impl Render for UpdateDialog {
             .track_focus(&self.focus)
             .key_context("UpdateDialog")
             .on_key_down(cx.listener(Self::key))
+            // The Shell binds Escape to DismissMenu, which would stop the session behind us.
+            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                cx.stop_propagation();
+                this.escape(cx);
+            }))
             .child(modal::overlay("update-dialog", card, {
                 let weak = cx.weak_entity();
                 move |_, cx| {

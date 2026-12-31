@@ -1396,6 +1396,11 @@ impl gpui::Render for BranchPopup {
                 this.cancel(cx);
                 cx.stop_propagation();
             }))
+            // The Shell binds Escape to DismissMenu, which would stop the session behind us.
+            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                this.cancel(cx);
+                cx.stop_propagation();
+            }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
                     this.cancel(cx);

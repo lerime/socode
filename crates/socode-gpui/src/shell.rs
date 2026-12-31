@@ -13050,4 +13050,100 @@ mod tests {
             "chat changes must reuse the project rail"
         );
     }
+
+    /// Opens a git dialog over the active session while it works, presses
+    /// Escape, and says which dialogs are left and whether it still works.
+    /// The session works in its own worktree, where no git tool waits on it.
+    fn escape_in_a_git_dialog(
+        cx: &mut TestAppContext,
+        name: &str,
+        open: impl FnOnce(
+            &mut crate::changes::Changes,
+            &mut Window,
+            &mut Context<crate::changes::Changes>,
+        ),
+    ) -> (Vec<&'static str>, bool) {
+        super::worktree_dialog::tests::bind(cx);
+        let (window, _, b) = window(cx);
+        let dialogs = |shell: &Shell, cx: &App| {
+            let panel = shell.right_panel.as_ref().expect("the right panel");
+            panel.read(cx).changes.read(cx).open_dialogs()
+        };
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open(b, w, cx);
+                shell.sessions[&b].update(cx, |session, _| {
+                    session.busy = true;
+                    session.settings.worktree_cwd = Some("/worktrees/feature".into());
+                });
+                shell.git_tool(w, cx, open);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                assert_eq!(shell.workspace.active, Some(b));
+                assert_eq!(dialogs(shell, cx), vec![name], "the dialog opens");
+            })
+            .unwrap();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                (dialogs(shell, cx), shell.sessions[&b].read(cx).busy)
+            })
+            .unwrap()
+    }
+    #[gpui::test]
+    fn escape_closes_the_commit_dialog_and_leaves_the_session_running(cx: &mut TestAppContext) {
+        let left = escape_in_a_git_dialog(cx, "commit", |changes, window, cx| {
+            changes.open_commit_dialog(window, cx)
+        });
+        assert_eq!(left, (vec![], true), "the dialog closes, the session runs");
+    }
+    #[gpui::test]
+    fn escape_closes_the_update_dialog_and_leaves_the_session_running(cx: &mut TestAppContext) {
+        let left = escape_in_a_git_dialog(cx, "update", |changes, window, cx| {
+            let source = crate::update_dialog::Source::Update(UpdateMethod::Merge);
+            changes.open_update_dialog(source, window, cx)
+        });
+        assert_eq!(left, (vec![], true), "the dialog closes, the session runs");
+    }
+    #[gpui::test]
+    fn escape_closes_the_merge_dialog_and_leaves_the_session_running(cx: &mut TestAppContext) {
+        let left = escape_in_a_git_dialog(cx, "merge", |changes, window, cx| {
+            changes.open_merge_dialog(None, window, cx)
+        });
+        assert_eq!(left, (vec![], true), "the dialog closes, the session runs");
+    }
+    #[gpui::test]
+    fn escape_closes_the_stash_dialog_and_leaves_the_session_running(cx: &mut TestAppContext) {
+        let left = escape_in_a_git_dialog(cx, "stash", |changes, window, cx| {
+            changes.open_stash_dialog(crate::stash_dialog::Intent::Manage, window, cx)
+        });
+        assert_eq!(left, (vec![], true), "the dialog closes, the session runs");
+    }
+    #[gpui::test]
+    fn escape_closes_the_stash_dialog_that_has_nothing_to_stash(cx: &mut TestAppContext) {
+        // Stash Changes… types into the message, which a clean tree does not draw.
+        let left = escape_in_a_git_dialog(cx, "stash", |changes, window, cx| {
+            changes.open_stash_dialog(crate::stash_dialog::Intent::Stash, window, cx)
+        });
+        assert_eq!(left, (vec![], true), "the dialog closes, the session runs");
+    }
+    #[gpui::test]
+    fn escape_closes_the_branch_switcher_and_leaves_the_session_running(cx: &mut TestAppContext) {
+        let left = escape_in_a_git_dialog(cx, "branches", |changes, window, cx| {
+            changes.toggle_branch_picker(crate::changes::BranchPlace::Modal, window, cx)
+        });
+        assert_eq!(left, (vec![], true), "the dialog closes, the session runs");
+    }
+    #[gpui::test]
+    fn escape_closes_the_conflict_dialog_and_leaves_the_session_running(cx: &mut TestAppContext) {
+        let left = escape_in_a_git_dialog(cx, "conflict", |changes, window, cx| {
+            changes.open_conflict_dialog(window, cx)
+        });
+        assert_eq!(left, (vec![], true), "the dialog closes, the session runs");
+    }
 }

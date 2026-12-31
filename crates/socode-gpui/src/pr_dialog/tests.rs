@@ -649,3 +649,59 @@ fn the_base_picker_lists_the_repos_branches_and_picking_one_reloads(cx: &mut Tes
         })
         .unwrap();
 }
+
+/// Stands in for the Shell: the workspace's key context, counting the
+/// `DismissMenu` actions that get past the dialog.
+struct Workspace {
+    dialog: Entity<PrDialog>,
+    dismissed: Rc<std::cell::Cell<usize>>,
+}
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dismissed = self.dismissed.clone();
+        gpui::div()
+            .size_full()
+            .key_context("Workspace")
+            .on_action(cx.listener(move |_, _: &crate::shell::DismissMenu, _, _| {
+                dismissed.set(dismissed.get() + 1)
+            }))
+            .child(self.dialog.clone())
+    }
+}
+
+#[gpui::test]
+fn escape_closes_the_dialog_and_never_reaches_the_workspace_behind_it(cx: &mut TestAppContext) {
+    cx.update(input::bind);
+    cx.update(crate::popover::bind);
+    cx.update(crate::shell::bind_keys);
+    let dismissed = Rc::new(std::cell::Cell::new(0));
+    let closed = Rc::new(std::cell::Cell::new(0));
+    let (count, closes) = (dismissed.clone(), closed.clone());
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), move |window, cx| {
+            let fake = Arc::new(Fake::new());
+            let dialog =
+                cx.new(|cx| PrDialog::new("/tmp/pr-test".into(), fake, None, None, window, cx));
+            cx.subscribe(&dialog, move |_, event: &PrDialogEvent, _| {
+                if matches!(event, PrDialogEvent::Close(_)) {
+                    closes.set(closes.get() + 1);
+                }
+            })
+            .detach();
+            cx.new(|_| Workspace {
+                dialog,
+                dismissed: count,
+            })
+        })
+        .unwrap()
+    });
+    let visual = &mut VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert_eq!(
+        (closed.get(), dismissed.get()),
+        (1, 0),
+        "the dialog closes; the workspace hears nothing"
+    );
+}

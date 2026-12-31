@@ -302,11 +302,17 @@ impl ConflictDialog {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        // Escape in the merge is too easy a way to lose work: only the list
-        // closes by it.
-        if event.keystroke.key == "escape" && self.busy.is_none() && self.merge.is_none() {
-            cx.emit(ConflictDialogEvent::Close);
+        if event.keystroke.key == "escape" {
+            self.escape(cx);
             cx.stop_propagation();
+        }
+    }
+
+    /// Escape in the merge is too easy a way to lose work: only the list
+    /// closes by it.
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_none() && self.merge.is_none() {
+            cx.emit(ConflictDialogEvent::Close);
         }
     }
 
@@ -619,6 +625,11 @@ impl Render for ConflictDialog {
             .track_focus(&self.focus)
             .key_context("ConflictDialog")
             .on_key_down(cx.listener(Self::key))
+            // The Shell binds Escape to DismissMenu, which would stop the session behind us.
+            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                cx.stop_propagation();
+                this.escape(cx);
+            }))
             // A press outside does not close it: the merge would be lost.
             .child(modal::overlay("conflict-dialog", card, |_, _| {}))
     }

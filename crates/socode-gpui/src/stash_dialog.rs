@@ -81,6 +81,9 @@ pub(crate) struct StashDialog {
     change_collapsed: HashSet<String>,
     /// The file tree under the message is open.
     picking: bool,
+    /// The message had the focus when the last change went: it takes it
+    /// back with the next one.
+    refocus_message: bool,
     keep_index: bool,
     reinstate_index: bool,
     armed: Option<Armed>,
@@ -181,6 +184,7 @@ impl StashDialog {
             change_rows: vec![],
             change_collapsed: HashSet::new(),
             picking: intent == Intent::Stash,
+            refocus_message: false,
             keep_index: false,
             reinstate_index: false,
             armed: None,
@@ -593,7 +597,16 @@ impl StashDialog {
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key != "escape" || self.busy {
+        if event.keystroke.key == "escape" {
+            self.escape(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Escape: disarms a button that waits for a second press, else leaves
+    /// the branch name, else closes the window. Nothing while git is at work.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
         if self.armed.take().is_some() {
@@ -603,7 +616,6 @@ impl StashDialog {
         } else {
             cx.emit(StashDialogEvent::Close);
         }
-        cx.stop_propagation();
     }
 
     fn toggle(
@@ -898,6 +910,18 @@ impl gpui::Render for StashDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (width, height) = self.size.size(window.viewport_size());
         let has_changes = self.has_changes();
+        // The message is drawn only with changes to shelve. A focus left on
+        // it is nowhere, and no key (Escape, first of all) reaches the window.
+        let message_focus = self.message.focus_handle(cx);
+        if has_changes && std::mem::take(&mut self.refocus_message) {
+            // Unless the focus went elsewhere meanwhile.
+            if self.focus.is_focused(window) {
+                window.focus(&message_focus, cx);
+            }
+        } else if !has_changes && message_focus.is_focused(window) {
+            self.refocus_message = true;
+            window.focus(&self.focus, cx);
+        }
         // The tree of files to shelve: as tall as its rows, up to a share of
         // the window, and scrolling past that.
         let change_count = self.change_rows.len();
@@ -1281,6 +1305,13 @@ impl gpui::Render for StashDialog {
             .track_focus(&self.focus)
             .key_context("StashDialog")
             .on_key_down(cx.listener(Self::key))
+            // The Shell binds Escape to DismissMenu, which would stop the session behind us.
+            .on_action(
+                cx.listener(|this, _: &crate::shell::DismissMenu, window, cx| {
+                    cx.stop_propagation();
+                    this.escape(window, cx);
+                }),
+            )
             .child(modal::overlay("stash-dialog", card, {
                 let weak = cx.weak_entity();
                 move |_, cx| {

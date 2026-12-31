@@ -965,6 +965,11 @@ impl Render for PrDialog {
             .track_focus(&self.focus)
             .key_context("PrDialog")
             .on_key_down(cx.listener(Self::key))
+            // The Shell binds Escape to DismissMenu, which would stop the session behind us.
+            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                cx.stop_propagation();
+                this.escape(cx);
+            }))
             .child(modal::overlay("pr-dialog", card, {
                 let weak = cx.weak_entity();
                 move |_, cx| {

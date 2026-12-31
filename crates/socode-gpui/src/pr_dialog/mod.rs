@@ -1431,9 +1431,15 @@ impl PrDialog {
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key != "escape" {
-            return;
+        if event.keystroke.key == "escape" {
+            self.escape(cx);
+            cx.stop_propagation();
         }
+    }
+
+    /// Escape: closes an open popup, else stops a description that is being
+    /// written, else closes the window unless it is at work.
+    pub(super) fn escape(&mut self, cx: &mut Context<Self>) {
         if self.popup.take().is_some() || self.metadata.read(cx).is_open() {
             cx.notify();
         } else if self.generating() {
@@ -1441,7 +1447,6 @@ impl PrDialog {
         } else if !self.busy() {
             self.close(cx);
         }
-        cx.stop_propagation();
     }
 }
 

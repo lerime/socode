@@ -138,7 +138,16 @@ impl CommitDialog {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.key != "escape" {
+        if event.keystroke.key == "escape" {
+            self.escape(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Escape: answers a confirmation with no, else stops a message that is
+    /// being written, else closes the window unless a commit is under way.
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.form.update(cx, |form, cx| form.dismiss_pending(cx)) {
             return;
         }
         let (generating, busy) = {
@@ -147,10 +156,8 @@ impl CommitDialog {
         };
         if generating {
             self.form.update(cx, |form, cx| form.cancel_generate(cx));
-            cx.stop_propagation();
         } else if !busy {
             cx.emit(CommitDialogEvent::Close);
-            cx.stop_propagation();
         }
     }
 }
@@ -461,6 +468,11 @@ impl Render for CommitDialog {
                 }),
             )
             .on_key_down(cx.listener(Self::key))
+            // The Shell binds Escape to DismissMenu, which would stop the session behind us.
+            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                cx.stop_propagation();
+                this.escape(cx);
+            }))
             .child(modal::overlay("commit-dialog", card, {
                 let weak = cx.weak_entity();
                 move |_, cx| {
@@ -733,6 +745,52 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn escape_answers_a_confirmation_first_and_only_then_closes_the_dialog(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        cx.update(input::bind);
+        let dir = crate::commit_form::tests::repo();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                open_dialog(cwd, window, cx)
+            })
+            .unwrap()
+        });
+        for _ in 0..5 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
+        }
+        let dialog = window.root(cx).unwrap();
+        let form = dialog.read_with(cx, |dialog, _| dialog.form.clone());
+        let closed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = closed.clone();
+        cx.update(|cx| {
+            cx.subscribe(&dialog, move |_, _: &CommitDialogEvent, _| {
+                count.set(count.get() + 1)
+            })
+            .detach()
+        });
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        form.update(visual, |form, cx| {
+            assert!(!form.files.is_empty(), "the changed files are listed");
+            form.ask_rollback(Surface::Dialog, &[0], false, cx);
+            assert!(form.pending.is_some(), "the rollback asks first");
+        });
+        visual.run_until_parked();
+        // Escape arrives as the Shell's action, not as a key.
+        visual.dispatch_action(crate::shell::DismissMenu);
+        visual.run_until_parked();
+        assert!(form.read_with(visual, |form, _| form.pending.is_none()));
+        assert_eq!(closed.get(), 0, "the dialog stays for the first Escape");
+        visual.dispatch_action(crate::shell::DismissMenu);
+        visual.run_until_parked();
+        assert_eq!(closed.get(), 1, "and closes on the next");
     }
 
     #[gpui::test]

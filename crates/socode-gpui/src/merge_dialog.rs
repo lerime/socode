@@ -661,6 +661,11 @@ impl Render for MergeDialog {
                     cx.stop_propagation();
                 }
             }))
+            // The Shell binds Escape to DismissMenu, which would stop the session behind us.
+            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                cx.stop_propagation();
+                this.cancel(cx);
+            }))
             .child(modal::overlay("merge-dialog", card, {
                 let weak = cx.weak_entity();
                 move |_, cx| {

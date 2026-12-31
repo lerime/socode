@@ -985,6 +985,23 @@ impl Changes {
         true
     }
 
+    /// The dialogs of [`Self::overlays`] that are open, by name.
+    #[cfg(test)]
+    pub(crate) fn open_dialogs(&self) -> Vec<&'static str> {
+        [
+            ("commit", self.commit_dialog.is_some()),
+            ("update", self.update_dialog.is_some()),
+            ("merge", self.merge_dialog.is_some()),
+            ("stash", self.stash_dialog.is_some()),
+            ("conflict", self.conflict_dialog.is_some()),
+            ("pull request", self.pr_dialog.is_some()),
+            ("branches", self.branch_picker.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, open)| open.then_some(name))
+        .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn branch_picker_open(&self) -> bool {
         self.branch_picker.is_some()
@@ -2021,6 +2038,13 @@ impl Render for Changes {
                                     window.focus(&this.list_focus, cx)
                                 }),
                             )
+                            // The Shell binds Escape to DismissMenu, which would stop
+                            // the session instead of answering a confirmation.
+                            .on_action(cx.listener(|this, _: &crate::shell::DismissMenu, _, cx| {
+                                if !this.form.update(cx, |form, cx| form.dismiss_pending(cx)) {
+                                    cx.propagate();
+                                }
+                            }))
                             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                                 if this
                                     .form
@@ -2202,5 +2226,75 @@ mod tests {
                 assert_eq!(request, changes.pr_request);
             })
             .unwrap();
+    }
+
+    /// Stands in for the Shell: the workspace's key context, counting the
+    /// `DismissMenu` actions that get past the panel.
+    struct Workspace {
+        changes: Entity<Changes>,
+        dismissed: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+    impl Render for Workspace {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let dismissed = self.dismissed.clone();
+            div()
+                .size_full()
+                .key_context("Workspace")
+                .on_action(cx.listener(move |_, _: &crate::shell::DismissMenu, _, _| {
+                    dismissed.set(dismissed.get() + 1)
+                }))
+                .child(self.changes.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn escape_answers_the_panels_confirmation_and_only_then_reaches_the_workspace(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(crate::input::bind);
+        cx.update(crate::shell::bind_keys);
+        let dir = crate::commit_form::tests::repo();
+        let cwd = dir.path().to_string_lossy().to_string();
+        let dismissed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = dismissed.clone();
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), move |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new(cwd, cx));
+                let changes = cx.new(|cx| Changes::new(git, window, cx));
+                changes.update(cx, |changes, cx| changes.set_enabled(true, cx));
+                cx.new(|_| Workspace {
+                    changes,
+                    dismissed: count,
+                })
+            })
+            .unwrap()
+        });
+        for _ in 0..5 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.run_until_parked();
+        }
+        let changes = window
+            .read_with(cx, |workspace, _| workspace.changes.clone())
+            .unwrap();
+        let form = changes.read_with(cx, |changes, _| changes.form.clone());
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.update(|window, cx| {
+            let list = changes.read(cx).list_focus.clone();
+            window.focus(&list, cx);
+            form.update(cx, |form, cx| {
+                assert!(!form.files.is_empty(), "the changed files are listed");
+                form.ask_rollback(Surface::Panel, &[0], false, cx);
+                assert!(form.pending.is_some(), "the rollback asks first");
+            });
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(form.read_with(visual, |form, _| form.pending.is_none()));
+        assert_eq!(dismissed.get(), 0, "the first Escape is the confirmation's");
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert_eq!(dismissed.get(), 1, "the next is the workspace's again");
     }
 }
