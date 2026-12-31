@@ -560,8 +560,9 @@ impl Shell {
         if let Some(open) = &self.everywhere {
             let view = open.view.clone();
             view.update(cx, |view, cx| {
+                view.dismiss_language_menu(cx);
                 if let Some(tab) = tab {
-                    view.select_tab(tab, cx);
+                    view.select_tab(tab, window, cx);
                 }
                 if let Some(query) = query {
                     view.set_query(query, cx);
@@ -691,6 +692,7 @@ impl Shell {
             px((viewport.height.as_f32() * 0.12).max(28.)),
         ));
         let weak = cx.weak_entity();
+        let language_menu = open.view.read(cx).language_menu_region();
         Some(
             div()
                 .absolute()
@@ -702,6 +704,7 @@ impl Shell {
                         .width(width)
                         .gap(0.)
                         .priority(80)
+                        .ignore(language_menu)
                         .on_dismiss(move |window, cx| {
                             let _ = weak.update(cx, |this, cx| this.close_everywhere(window, cx));
                         })
@@ -1160,9 +1163,9 @@ mod tests {
             .unwrap();
         // Content tab: inside the files, opened at the match.
         window
-            .update(cx, |shell, _, cx| {
+            .update(cx, |shell, w, cx| {
                 let view = shell.everywhere.as_ref().unwrap().view.clone();
-                view.update(cx, |v, cx| v.select_tab(Tab::Content, cx));
+                view.update(cx, |v, cx| v.select_tab(Tab::Content, w, cx));
                 shell.set_everywhere_query("needle".into(), cx);
             })
             .unwrap();
@@ -1376,6 +1379,840 @@ mod tests {
                 let cwd = shell.switch_to_file_project("/elsewhere/z.rs", w, cx);
                 assert_eq!(cwd, shell.working_copy());
                 assert_eq!(shell.workspace.project, b);
+            })
+            .unwrap();
+    }
+
+    fn wait_for(
+        visual: &mut gpui::VisualTestContext,
+        window: gpui::WindowHandle<Shell>,
+        check: impl Fn(&Shell, &App) -> bool,
+        what: &str,
+    ) {
+        for _ in 0..300 {
+            visual.executor().advance_clock(Duration::from_millis(100));
+            visual.run_until_parked();
+            let done = window
+                .update(visual, |shell, _, cx| check(shell, cx))
+                .unwrap();
+            if done {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[gpui::test]
+    fn file_mask_typing_checkbox_language_picking_shared_h_and_all_files(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            super::super::bind_keys(cx);
+            crate::popover::bind(cx);
+        });
+        let dir = project_with(&[
+            "src/a.rs",
+            "src/b.rs",
+            "src/c.rs",
+            "scripts/one.py",
+            "scripts/two.PYI",
+            "web/app.js",
+            "web/lib.mjs",
+            "nextjs/readme.md",
+            "native/core.c",
+            "native/core.h",
+            "native/extra.cpp",
+            "notes.custom",
+        ]);
+        let cwd = dir.path().to_string_lossy().to_string();
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.project = cwd.clone();
+                shell.open_everywhere(Some(Tab::Content), Some("needle".into()), w, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let Some(open) = &shell.everywhere else {
+                    return false;
+                };
+                let view = open.view.read(cx);
+                view.language_counts().len() == 6 && view.row_labels().len() == 12
+            },
+            "initial counts and 12 content matches",
+        );
+
+        // Off and empty on open; narrow window keeps >= 110px of text and never overflows dialog.
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert!(!view.mask_enabled());
+                assert!(view.mask_text(cx).is_empty());
+            })
+            .unwrap();
+        let card = visual.debug_bounds("everywhere").unwrap();
+        let mask_box = visual.debug_bounds("everywhere-mask-box").unwrap();
+        let mask_field = visual.debug_bounds("everywhere-mask-field").unwrap();
+        assert!(mask_box.right() <= card.right(), "{mask_box:?} vs {card:?}");
+        assert!(mask_field.size.width >= px(110.), "{mask_field:?}");
+
+        // Typing in the mask field with real key input ticks the checkbox and filters by file name only.
+        window
+            .update(visual, |shell, w, cx| {
+                let mask = shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .mask
+                    .clone();
+                w.focus(&mask.focus_handle(cx), cx);
+            })
+            .unwrap();
+        visual.simulate_input("*js");
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.mask_enabled() && view.row_labels().len() == 2
+            },
+            "typed *js ticks checkbox and matches app.js + lib.mjs only",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                let files: Vec<String> = view.row_labels().into_iter().map(|(_, d)| d).collect();
+                assert_eq!(files, ["web/app.js:2", "web/lib.mjs:2"]);
+            })
+            .unwrap();
+
+        // Unticking the checkbox starts exactly one search, finds all files, and keeps the mask text.
+        let gen_before = window
+            .update(visual, |shell, _, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .search_generation()
+            })
+            .unwrap();
+        let toggle = visual.debug_bounds("everywhere-mask-toggle").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                !view.mask_enabled() && view.row_labels().len() == 12
+            },
+            "unticking checkbox searches all 12 files",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert_eq!(view.search_generation(), gen_before + 1);
+                assert_eq!(view.mask_text(cx), "*js");
+            })
+            .unwrap();
+
+        // While checkbox is off, set hand-written + JS text, open chevron: "All files" is ticked,
+        // JavaScript is shown unticked; picking JavaScript ticks checkbox, keeps patterns (no removal),
+        // and starts exactly one search even though the text itself does not change.
+        window
+            .update(visual, |shell, _, cx| {
+                let mask = shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .mask
+                    .clone();
+                mask.update(cx, |input, cx| {
+                    input.set_text("*.custom, *.js, *.jsx, *.mjs, *.cjs".into(), cx)
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        // Uncheck again so we test picking a language while the checkbox is off.
+        let toggle = visual.debug_bounds("everywhere-mask-toggle").unwrap();
+        visual.simulate_click(toggle.center(), Default::default());
+        visual.run_until_parked();
+
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+        let gen_before = window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert!(!view.mask_enabled());
+                let menu = view.language_menu().expect("language menu is open");
+                let checked = |id: &str| {
+                    menu.read(cx).items().iter().any(|item| {
+                        matches!(item, crate::popover::MenuItem::Action(a) if a.id.as_ref() == id && a.checked)
+                    })
+                };
+                assert!(checked("all"), "All files ticked when checkbox is off");
+                assert!(!checked("javascript"), "JS unticked while checkbox is off");
+                view.search_generation()
+            })
+            .unwrap();
+
+        let js_row = visual.debug_bounds("menu-action-javascript").unwrap();
+        visual.simulate_click(js_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.mask_enabled() && view.row_labels().len() == 3
+            },
+            "picking JS while off ticks checkbox and keeps *.custom + JS",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert_eq!(view.search_generation(), gen_before + 1);
+                assert!(view.language_menu().is_some(), "menu stays open");
+                assert_eq!(view.mask_text(cx), "*.custom, *.js, *.jsx, *.mjs, *.cjs");
+            })
+            .unwrap();
+
+        // Unpicking JavaScript removes only its patterns, keeps hand-written `*.custom`, and starts one search.
+        let gen_before = window
+            .update(visual, |shell, _, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .search_generation()
+            })
+            .unwrap();
+        let js_row = visual.debug_bounds("menu-action-javascript").unwrap();
+        visual.simulate_click(js_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.mask_text(cx) == "*.custom" && view.row_labels().len() == 1
+            },
+            "unpicking JS leaves hand-written *.custom",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert_eq!(view.search_generation(), gen_before + 1);
+            })
+            .unwrap();
+
+        // C and C++ share `*.h`: picking both, unpicking C keeps `*.h` for C++.
+        let c_row = visual.debug_bounds("menu-action-c").unwrap();
+        visual.simulate_click(c_row.center(), Default::default());
+        visual.run_until_parked();
+        let cpp_row = visual.debug_bounds("menu-action-cpp").unwrap();
+        visual.simulate_click(cpp_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .row_labels()
+                    .len()
+                    == 4
+            },
+            "*.custom + C + C++ matches",
+        );
+        let c_row = visual.debug_bounds("menu-action-c").unwrap();
+        visual.simulate_click(c_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .row_labels()
+                    .len()
+                    == 3
+            },
+            "removing C keeps *.h for C++",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                let mask = view.mask_text(cx);
+                assert!(
+                    mask.contains("*.h") && !mask.contains("*.c,") && mask.contains("*.custom"),
+                    "{mask}"
+                );
+            })
+            .unwrap();
+
+        // Empty text names the mask (shortened when long).
+        window
+            .update(visual, |shell, _, cx| {
+                shell.set_everywhere_query("absent_xyz".into(), cx);
+            })
+            .unwrap();
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.row_labels().is_empty()
+                    && view
+                        .empty_message_text(cx)
+                        .starts_with("No results for “absent_xyz” in files matching ")
+                    && view.empty_message_text(cx).ends_with('…')
+            },
+            "shortened empty text naming long mask",
+        );
+
+        // "All files" clears the mask text, starts exactly one search, and restores all 12 matches.
+        window
+            .update(visual, |shell, _, cx| {
+                shell.set_everywhere_query("needle".into(), cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let gen_before = window
+            .update(visual, |shell, _, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .search_generation()
+            })
+            .unwrap();
+        let all_row = visual.debug_bounds("menu-action-all").unwrap();
+        visual.simulate_click(all_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.mask_text(cx).is_empty() && view.row_labels().len() == 12
+            },
+            "All files clears mask text and returns all 12 matches",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert_eq!(view.search_generation(), gen_before + 1);
+            })
+            .unwrap();
+
+        // A second click on the chevron closes the list while the dialog stays open.
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                let open = shell
+                    .everywhere
+                    .as_ref()
+                    .expect("second click on chevron must keep dialog open");
+                let view = open.view.read(cx);
+                assert!(view.language_menu().is_none(), "list closed");
+                assert!(
+                    view.mask.focus_handle(cx).is_focused(w),
+                    "focus returned to mask field"
+                );
+            })
+            .unwrap();
+
+        // Down and Enter in the mask field move in and open the filtered results.
+        window
+            .update(visual, |shell, w, cx| {
+                let mask = shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .mask
+                    .clone();
+                w.focus(&mask.focus_handle(cx), cx);
+            })
+            .unwrap();
+        visual.simulate_input("*js");
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .row_labels()
+                    .len()
+                    == 2
+            },
+            "filtered to app.js and lib.mjs before Down+Enter",
+        );
+        visual.simulate_keystrokes("down");
+        visual.simulate_keystrokes("enter");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, _| {
+                assert!(shell.everywhere.is_none(), "Enter opened the result");
+                let opened = &shell.workspace.recent_files[&cwd][0];
+                assert!(
+                    opened.ends_with("web/lib.mjs"),
+                    "Down moved from app.js to lib.mjs, opened {opened}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn language_menu_handles_escape_tab_from_mask_shortcut_outside_all_tab_and_reopen(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            super::super::bind_keys(cx);
+            crate::popover::bind(cx);
+        });
+        let dir = project_with(&["a.rs", "b.py"]);
+        let cwd = dir.path().to_string_lossy().to_string();
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.workspace.project = cwd.clone();
+                shell.open_everywhere(Some(Tab::Content), Some("needle".into()), w, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.language_counts().len() == 2 && view.row_labels().len() == 2
+            },
+            "2 languages indexed",
+        );
+
+        // Open menu, pick Rust, then Esc once: closes only the list and restores focus.
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+        let rust_row = visual.debug_bounds("menu-action-rust").unwrap();
+        visual.simulate_click(rust_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .row_labels()
+                    .len()
+                    == 1
+            },
+            "Rust-only match",
+        );
+
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                let open = shell.everywhere.as_ref().expect("dialog stays open");
+                let view = open.view.read(cx);
+                assert!(view.language_menu().is_none(), "list closed");
+                assert!(view.input.focus_handle(cx).is_focused(w), "focus returned");
+            })
+            .unwrap();
+
+        // Tab from the mask field changes the tab and focuses the search field.
+        window
+            .update(visual, |shell, w, cx| {
+                let mask = shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .mask
+                    .clone();
+                w.focus(&mask.focus_handle(cx), cx);
+            })
+            .unwrap();
+        visual.simulate_keystrokes("tab");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert_eq!(view.tab(), Tab::Symbols);
+                assert!(
+                    view.input.focus_handle(cx).is_focused(w),
+                    "Tab from mask field focuses search input"
+                );
+            })
+            .unwrap();
+
+        // All tab is unfiltered even though mask is enabled for Content.
+        window
+            .update(visual, |shell, w, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.clone();
+                view.update(cx, |v, cx| v.select_tab(Tab::All, w, cx));
+            })
+            .unwrap();
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                let rows = view.row_labels();
+                rows.iter().any(|(_, d)| d == "a.rs:2") && rows.iter().any(|(_, d)| d == "b.py:2")
+            },
+            "All tab shows matches from both Rust and Python",
+        );
+
+        // Back to Content: Cmd+Shift+F while the list is open closes it and focuses the search field.
+        window
+            .update(visual, |shell, w, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.clone();
+                view.update(cx, |v, cx| v.select_tab(Tab::Content, w, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+        let shortcut = if cfg!(target_os = "macos") {
+            "cmd-shift-f"
+        } else {
+            "ctrl-shift-f"
+        };
+        visual.simulate_keystrokes(shortcut);
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                let open = shell
+                    .everywhere
+                    .as_ref()
+                    .expect("dialog stays open after FindInFiles shortcut");
+                let view = open.view.read(cx);
+                assert!(view.language_menu().is_none(), "list closed by shortcut");
+                assert!(
+                    view.input.focus_handle(cx).is_focused(w),
+                    "search field focused"
+                );
+            })
+            .unwrap();
+
+        // Tab with the list open switches tab, closes the list and focuses the search field.
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+        visual.simulate_keystrokes("tab");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert_eq!(view.tab(), Tab::Symbols);
+                assert!(view.language_menu().is_none());
+                assert!(view.input.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+
+        // Press elsewhere in the dialog closes only the list and returns focus.
+        window
+            .update(visual, |shell, w, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.clone();
+                view.update(cx, |v, cx| v.select_tab(Tab::Content, w, cx));
+            })
+            .unwrap();
+        visual.run_until_parked();
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+        let results = visual.debug_bounds("everywhere-results").unwrap();
+        let inside_dialog = gpui::point(results.left() + px(12.), results.bottom() - px(12.));
+        visual.simulate_click(inside_dialog, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                let open = shell.everywhere.as_ref().expect("dialog stays open");
+                let view = open.view.read(cx);
+                assert!(view.language_menu().is_none());
+                assert!(view.input.focus_handle(cx).is_focused(w));
+            })
+            .unwrap();
+
+        // Esc closes the dialog, and reopening forgets the mask and checkbox.
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, w, cx| {
+                assert!(shell.everywhere.is_none());
+                shell.open_everywhere(Some(Tab::Content), Some("needle".into()), w, cx);
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                assert!(!view.mask_enabled());
+                assert!(view.mask_text(cx).is_empty());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn pressing_language_list_outside_the_dialog_card_never_closes_the_dialog(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::app_views::AppView;
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            super::super::bind_keys(cx);
+            crate::popover::bind(cx);
+        });
+        let dir = project_with(&["a.rs", "b.py"]);
+        let cwd = dir.path().to_string_lossy().to_string();
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                shell.open_app(AppView::Inbox, w, cx);
+                shell.workspace.project = cwd.clone();
+                shell.open_everywhere(Some(Tab::Content), Some("needle".into()), w, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .language_counts()
+                    .len()
+                    == 2
+            },
+            "languages counted",
+        );
+
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+
+        // Narrow viewport so the Align::End language menu extends past the dialog card's edge.
+        visual.simulate_window_resize(window.into(), gpui::size(px(240.), px(700.)));
+        visual.run_until_parked();
+
+        let card = visual.debug_bounds("everywhere").unwrap();
+        let row = visual.debug_bounds("menu-action-rust").unwrap();
+        let card_left = card.left() - px(1.);
+        let card_right = card.right() + px(1.);
+        let outside_point = if row.right() > card_right + px(1.) {
+            gpui::point(row.right() - px(1.), row.center().y)
+        } else {
+            gpui::point(row.left() + px(1.), row.center().y)
+        };
+        assert!(
+            (outside_point.x < card_left || outside_point.x > card_right)
+                && row.contains(&outside_point),
+            "expected menu row {row:?} to extend outside dialog card {card:?}"
+        );
+
+        visual.simulate_click(outside_point, Default::default());
+        visual.run_until_parked();
+        window
+            .update(visual, |shell, _, cx| {
+                let open = shell
+                    .everywhere
+                    .as_ref()
+                    .expect("press on list outside card must not close dialog");
+                let view = open.view.read(cx);
+                assert!(view.language_menu().is_some(), "menu stays open");
+                assert!(view.mask_enabled());
+                assert_eq!(view.mask_text(cx), "*.rs");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn language_counts_and_filter_cover_all_open_projects(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::input::bind(cx);
+            super::super::bind_keys(cx);
+            crate::popover::bind(cx);
+        });
+        let one = project_with(&["a.rs", "b.rs"]);
+        let two = project_with(&["c.rs", "d.py", "e.py", "f.py"]);
+        let path = |d: &tempfile::TempDir| {
+            d.path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (a, b) = (path(&one), path(&two));
+        let (window, _, _) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, w, cx| {
+                crate::open_projects::publish(&[a.clone(), b.clone()], cx);
+                shell.workspace.projects = vec![a.clone(), b.clone()];
+                shell.workspace.project = a.clone();
+                shell.open_everywhere(Some(Tab::Content), Some("needle".into()), w, cx);
+            })
+            .unwrap();
+        let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                shell
+                    .everywhere
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .read(cx)
+                    .language_counts()
+                    == [("rust", 2)]
+            },
+            "single project counts",
+        );
+
+        // Open the language menu before enabling All open projects so it must update live.
+        let chevron = visual.debug_bounds("everywhere-mask-chevron").unwrap();
+        visual.simulate_click(chevron.center(), Default::default());
+        visual.run_until_parked();
+
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.clone();
+                view.update(cx, |v, cx| v.set_all_projects(true, cx));
+            })
+            .unwrap();
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.language_counts() == [("python", 3), ("rust", 3)]
+            },
+            "merged language counts across both projects",
+        );
+
+        // The open menu updated live with Python from the second project.
+        let py_row = visual.debug_bounds("menu-action-python").unwrap();
+        visual.simulate_click(py_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.row_labels().len() == 3
+                    && view
+                        .row_labels()
+                        .iter()
+                        .all(|(_, detail)| detail.ends_with(".py:2"))
+            },
+            "only Python files across all open projects",
+        );
+
+        // Turning "all open projects" off keeps the ticked Python row listed at the end with count 0
+        // so the user can untick it on its own.
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.clone();
+                view.update(cx, |v, cx| v.set_all_projects(false, cx));
+            })
+            .unwrap();
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.language_counts() == [("rust", 2)] && view.row_labels().is_empty()
+            },
+            "single project counts with Python filter still active",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                let menu = view.language_menu().expect("menu stays open");
+                let rows: Vec<(String, Option<String>, bool)> = menu
+                    .read(cx)
+                    .items()
+                    .iter()
+                    .filter_map(|item| match item {
+                        crate::popover::MenuItem::Action(action) => Some((
+                            action.id.to_string(),
+                            action.value.as_ref().map(ToString::to_string),
+                            action.checked,
+                        )),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    rows,
+                    [
+                        ("all".into(), None, false),
+                        ("rust".into(), Some("2".into()), false),
+                        ("python".into(), Some("0".into()), true),
+                    ]
+                );
+            })
+            .unwrap();
+
+        // Unticking that 0-count language clears its filter and drops it from the list.
+        let py_row = visual.debug_bounds("menu-action-python").unwrap();
+        visual.simulate_click(py_row.center(), Default::default());
+        wait_for(
+            visual,
+            window,
+            |shell, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                view.mask_text(cx).is_empty() && view.row_labels().len() == 2
+            },
+            "unticking 0-count Python restores Rust results",
+        );
+        window
+            .update(visual, |shell, _, cx| {
+                let view = shell.everywhere.as_ref().unwrap().view.read(cx);
+                let menu = view.language_menu().expect("menu stays open");
+                let ids: Vec<String> = menu
+                    .read(cx)
+                    .action_rows()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                assert_eq!(ids, ["all", "rust"]);
             })
             .unwrap();
     }

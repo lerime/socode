@@ -63,6 +63,10 @@ pub struct SearchOptions {
     pub regex: bool,
     pub include: Option<String>,
     pub exclude: Option<String>,
+    /// File-name glob masks (separated by commas, semicolons or whitespace);
+    /// blank or `None` searches all files.
+    #[serde(default)]
+    pub mask: Option<String>,
     #[serde(default)]
     pub search_id: String,
     /// Search the files `.gitignore` hides too (dependency and build folders
@@ -398,7 +402,7 @@ fn walk_search(
     threads: usize,
 ) -> Result<SearchResult, String> {
     let matcher = build_matcher(options, query)?;
-    let filters = PathFilters::new(&options.include, &options.exclude)?;
+    let filters = PathFilters::new(&options.include, &options.exclude, &options.mask)?;
 
     let found = Mutex::new(Vec::new());
     let full = AtomicBool::new(false);
@@ -856,7 +860,7 @@ fn run_replace(
                 if !crate::files::is_indexable_root(root) {
                     continue;
                 }
-                let filters = PathFilters::new(&options.include, &options.exclude)?;
+                let filters = PathFilters::new(&options.include, &options.exclude, &options.mask)?;
                 let (ctx, filters, seen, first_error) = (&ctx, &filters, &seen, &first_error);
                 walker_with_limit(root, options.include_ignored, filters.exclude.clone(), None)
                     .threads(search_threads())
@@ -948,22 +952,96 @@ fn glob_tokens(value: &Option<String>) -> Vec<String> {
         .collect()
 }
 
-/// The "files to include" and "files to exclude" filters of a search. Each
-/// is a comma-separated list of globs read the way a `.gitignore` line (and
-/// ripgrep's `--glob`) is: `*.rs` is any Rust file, `src` everything in a
-/// folder or file of that name, `src/*.rs` only the files right in `src`,
-/// `src/**/*.rs` those at any depth below it. They narrow what the walk
+/// Splits a file-mask string into individual glob tokens separated by commas,
+/// semicolons or whitespace.
+pub fn mask_tokens(value: &str) -> Vec<&str> {
+    value
+        .split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// File-name-only glob filter (case-insensitive, never inspects parent folders).
+enum MaskFilter {
+    /// Blank or missing mask: every file passes.
+    Any,
+    /// Non-empty mask whose tokens cannot match a file name (e.g. all contain `/`).
+    None,
+    /// Case-insensitive globs matched against `Path::file_name()` only.
+    Globs(Gitignore),
+}
+
+impl MaskFilter {
+    fn new(value: &Option<String>) -> Result<Self, String> {
+        let Some(text) = value.as_deref() else {
+            return Ok(Self::Any);
+        };
+        let tokens = mask_tokens(text);
+        if tokens.is_empty() {
+            return Ok(Self::Any);
+        }
+        let mut builder = GitignoreBuilder::new("");
+        builder
+            .case_insensitive(true)
+            .map_err(|error| error.to_string())?;
+        let mut added = 0usize;
+        for token in tokens {
+            // A mask with a path separator matches no file name.
+            if token.contains('/') {
+                continue;
+            }
+            let line = match token.chars().next() {
+                Some('!' | '#') => format!("\\{token}"),
+                _ => token.to_owned(),
+            };
+            builder
+                .add_line(None, &line)
+                .map_err(|error| error.to_string())?;
+            added += 1;
+        }
+        if added == 0 {
+            return Ok(Self::None);
+        }
+        builder
+            .build()
+            .map(Self::Globs)
+            .map_err(|error| error.to_string())
+    }
+
+    fn matches(&self, relative: &Path) -> bool {
+        match self {
+            Self::Any => true,
+            Self::None => false,
+            Self::Globs(globs) => relative
+                .file_name()
+                .is_some_and(|name| globs.matched(Path::new(name), false).is_ignore()),
+        }
+    }
+}
+
+/// The "files to include", "files to exclude" and file-name mask filters of a
+/// search. Include and exclude are comma-separated globs read the way a
+/// `.gitignore` line (and ripgrep's `--glob`) is: `*.rs` is any Rust file,
+/// `src` everything in a folder or file of that name, `src/*.rs` only the
+/// files right in `src`, `src/**/*.rs` those at any depth below it. The mask
+/// matches the file name only, ignoring case. Filters narrow what the walk
 /// finds and never bring back a file that is ignored.
 struct PathFilters {
     include: Option<Gitignore>,
     exclude: Option<Gitignore>,
+    mask: MaskFilter,
 }
 
 impl PathFilters {
-    fn new(include: &Option<String>, exclude: &Option<String>) -> Result<Self, String> {
+    fn new(
+        include: &Option<String>,
+        exclude: &Option<String>,
+        mask: &Option<String>,
+    ) -> Result<Self, String> {
         Ok(Self {
             include: glob_set(include)?,
             exclude: glob_set(exclude)?,
+            mask: MaskFilter::new(mask)?,
         })
     }
 
@@ -974,7 +1052,9 @@ impl PathFilters {
                 .matched_path_or_any_parents(relative, false)
                 .is_ignore()
         };
-        self.include.as_ref().is_none_or(matches) && !self.exclude.as_ref().is_some_and(matches)
+        self.include.as_ref().is_none_or(matches)
+            && !self.exclude.as_ref().is_some_and(matches)
+            && self.mask.matches(relative)
     }
 }
 
@@ -1013,6 +1093,7 @@ mod tests {
             regex: false,
             include: None,
             exclude: None,
+            mask: None,
             search_id: String::new(),
             include_ignored: false,
         }
@@ -1790,5 +1871,175 @@ mod tests {
         let limited = search_file(root, &big, &root_options(root, "needle"), &cancel).unwrap();
         assert_eq!(limited.matches.len(), MAX_MATCHES);
         assert!(limited.truncated);
+    }
+
+    #[test]
+    fn file_mask_matches_names_only_honors_separators_case_globs_ignore_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "--quiet"]);
+        let write = |relative: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "zzneedle\n").unwrap();
+        };
+        std::fs::write(root.join(".gitignore"), "ignored.js\n").unwrap();
+        for file in [
+            "src/app.js",
+            "src/lib.mjs",
+            "src/App.JSX",
+            "nextjs/readme.md",
+            "src/main.py",
+            "src/skip.py",
+            "other/script.PY",
+            "ignored.js",
+            "Dockerfile",
+            "Dockerfile.dev",
+            "!odd.txt",
+            "#hash.txt",
+        ] {
+            write(file);
+        }
+        let found = |mask: Option<&str>, include: Option<&str>, exclude: Option<&str>| {
+            let mut found: Vec<String> = search_project(
+                root,
+                &SearchOptions {
+                    include: include.map(str::to_owned),
+                    exclude: exclude.map(str::to_owned),
+                    mask: mask.map(str::to_owned),
+                    ..options("zzneedle")
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+            .matches
+            .into_iter()
+            .map(|m| m.relative)
+            .collect();
+            found.sort();
+            found
+        };
+
+        // Blank or missing mask searches all non-ignored files.
+        let all = found(None, None, None);
+        assert_eq!(all.len(), 11);
+        assert_eq!(found(Some("  , ; \t "), None, None), all);
+
+        // Name-only matching: `*js` matches `app.js` and `lib.mjs`, NOT `nextjs/readme.md`,
+        // and never brings back `ignored.js`.
+        assert_eq!(
+            found(Some("*js"), None, None),
+            ["src/app.js", "src/lib.mjs"]
+        );
+
+        // Case-insensitive and all three separators (comma, semicolon, whitespace).
+        assert_eq!(
+            found(Some("*.JS; *.JSX  *.PY"), None, None),
+            [
+                "other/script.PY",
+                "src/App.JSX",
+                "src/app.js",
+                "src/main.py",
+                "src/skip.py",
+            ]
+        );
+
+        // Dockerfile exact name and prefix glob.
+        assert_eq!(
+            found(Some("Dockerfile, Dockerfile.*"), None, None),
+            ["Dockerfile", "Dockerfile.dev"]
+        );
+
+        // Leading `!` and `#` are literal, not negation or comments.
+        assert_eq!(
+            found(Some("!odd.txt, #hash.txt"), None, None),
+            ["!odd.txt", "#hash.txt"]
+        );
+
+        // A mask containing `/` matches nothing (even leading `/`); another mask alongside still matches.
+        assert!(found(Some("src/*.js"), None, None).is_empty());
+        assert!(found(Some("/*.js"), None, None).is_empty());
+        assert_eq!(found(Some("src/*.js, *.mjs"), None, None), ["src/lib.mjs"]);
+
+        // Combines with include and exclude.
+        assert_eq!(
+            found(Some("*.py"), Some("src"), Some("src/skip.py")),
+            ["src/main.py"]
+        );
+
+        // Invalid glob returns an error like an invalid include does.
+        let bad_include = SearchOptions {
+            include: Some("[z-a]".into()),
+            ..options("zzneedle")
+        };
+        let bad_mask = SearchOptions {
+            mask: Some("[z-a]".into()),
+            ..options("zzneedle")
+        };
+        assert!(search_project(root, &bad_include, &AtomicBool::new(false)).is_err());
+        assert!(search_project(root, &bad_mask, &AtomicBool::new(false)).is_err());
+
+        // Deserializing SearchOptions without `mask` defaults to None.
+        let parsed: SearchOptions =
+            serde_json::from_str(r#"{"cwd":"/tmp","query":"needle"}"#).unwrap();
+        assert_eq!(parsed.mask, None);
+
+        // Replace honors the mask too.
+        let replace_opts = SearchOptions {
+            mask: Some("*.mjs".into()),
+            ..root_options(root, "zzneedle")
+        };
+        let report = replace_in_projects(
+            &[replace_opts],
+            "replaced",
+            &ReplaceTarget::All,
+            &HashSet::new(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!((report.matches, report.files), (1, 1));
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.mjs")).unwrap(),
+            "replaced\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/app.js")).unwrap(),
+            "zzneedle\n"
+        );
+    }
+
+    #[test]
+    fn every_language_sample_file_matches_both_language_and_mask() {
+        for language in crate::search::languages::LANGUAGES {
+            assert!(
+                language.matches_file_name(language.sample_file),
+                "{} should match its sample file {}",
+                language.id,
+                language.sample_file
+            );
+            let mask = language.patterns().join(", ");
+            let filter = MaskFilter::new(&Some(mask.clone())).unwrap();
+            assert!(
+                filter.matches(Path::new(language.sample_file)),
+                "{} sample file {} should pass mask {mask:?}",
+                language.id,
+                language.sample_file
+            );
+            // Also verify every pattern-derived file name matches both.
+            for &name in language.names {
+                assert!(language.matches_file_name(name));
+                assert!(filter.matches(Path::new(name)));
+            }
+            for &prefix in language.prefixes {
+                let sample = format!("{prefix}local");
+                assert!(language.matches_file_name(&sample));
+                assert!(filter.matches(Path::new(&sample)));
+            }
+            for &ext in language.extensions {
+                let sample = format!("file.{ext}");
+                assert!(language.matches_file_name(&sample));
+                assert!(filter.matches(Path::new(&sample)));
+            }
+        }
     }
 }

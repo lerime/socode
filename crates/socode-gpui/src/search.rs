@@ -439,6 +439,7 @@ impl SearchView {
                             regex: false,
                             include: None,
                             exclude: None,
+                            mask: None,
                             search_id: String::new(),
                             include_ignored,
                         },

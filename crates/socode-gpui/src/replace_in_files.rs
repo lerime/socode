@@ -277,6 +277,7 @@ impl ReplaceInFilesDialog {
             } else {
                 None
             },
+            mask: None,
             search_id: String::new(),
             include_ignored: false,
         }

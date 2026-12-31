@@ -250,6 +250,7 @@ impl ProjectSearch {
             regex: self.regex,
             include: filter(&self.include),
             exclude: filter(&self.exclude),
+            mask: None,
             search_id: String::new(),
             include_ignored: self.include_ignored,
         }
