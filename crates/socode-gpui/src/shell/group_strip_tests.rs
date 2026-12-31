@@ -71,6 +71,49 @@ fn a_group_draws_one_strip_with_a_tab_per_member(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn hovering_a_tabs_title_shows_it_whole_in_a_tooltip_as_the_rail_does(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let (window, _, c, _) = stacked(cx);
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let tip_at = |cx: &mut VisualTestContext, position| {
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        cx.refresh().unwrap();
+        cx.debug_bounds("theme-tip").is_some()
+    };
+    let title = bounds(cx, format!("group-tab-title-{c}")).unwrap();
+    let mark = point(title.left() - px(10.), title.center().y);
+    assert!(!tip_at(cx, mark), "the tab's mark shows no tooltip");
+    assert!(tip_at(cx, title.center()));
+    assert!(!tip_at(cx, mark));
+    window
+        .update(cx, |shell, w, cx| {
+            shell.run_menu(MenuTarget::GroupTab(c), "rename", None, w, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        !tip_at(cx, title.center()),
+        "a tab being renamed shows no tooltip"
+    );
+    // A pinned tab draws no title, so its mark shows the tooltip.
+    window
+        .update(cx, |shell, w, cx| {
+            shell.finish_rename(false, w, cx);
+            shell.workspace.set_pinned(c, true);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.refresh().unwrap();
+    let tab = bounds(cx, format!("group-tab-{c}")).unwrap();
+    assert!(tip_at(cx, tab.center()));
+}
+
+#[gpui::test]
 fn clicking_a_hidden_tab_shows_it_in_place_without_pane_motion(cx: &mut TestAppContext) {
     let (window, b, c, d) = stacked(cx);
     cx.update(|cx| cx.set_reduce_motion(false));
