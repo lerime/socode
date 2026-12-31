@@ -58,6 +58,9 @@ mod emulator_selftest;
 mod everywhere;
 mod file_panes;
 mod fork_session;
+mod git_tool_window;
+#[cfg(test)]
+mod git_tool_window_tests;
 mod group_strip;
 mod harness_footer;
 mod idle_agents;
@@ -258,6 +261,7 @@ actions!(
         GitMerge,
         GitStash,
         GitUnstash,
+        ToggleGitToolWindow,
         MinimizeWindow,
         ZoomWindow,
         ZoomIn,
@@ -1063,6 +1067,8 @@ pub(crate) struct Shell {
     skip_session_click: bool,
     /// Live terminals of each project's dock, in the dock's tab order.
     terminals: HashMap<String, Vec<Entity<Terminal>>>,
+    /// The Git tool window, made when first opened; a dock tab shows it.
+    git_tool_window: Option<Entity<crate::git_tool_window::GitToolWindow>>,
     /// Live shells of `workspace.terminal_panes`, spawned when first shown.
     terminal_pane_views: HashMap<i64, Entity<Terminal>>,
     /// Pages of `workspace.browser_panes`, made when first shown.
@@ -1490,6 +1496,7 @@ impl Shell {
             sidebar_auto_hidden: false,
             sidebar_fitted_room: None,
             terminals: HashMap::new(),
+            git_tool_window: None,
             terminal_pane_views: HashMap::new(),
             browser_pages: HashMap::new(),
             emulator_views: HashMap::new(),
@@ -2660,6 +2667,7 @@ impl Shell {
                         sha: sha.clone(),
                         short_sha: short_sha.clone(),
                         subject: subject.clone(),
+                        path: None,
                     },
                     OpenIn::PREVIEW,
                     window,
@@ -4856,6 +4864,7 @@ impl Shell {
                             sha: sha.clone(),
                             short_sha: short_sha.clone(),
                             subject: subject.clone(),
+                            path: None,
                         },
                         OpenIn::PREVIEW,
                         window,
@@ -9169,6 +9178,9 @@ impl Render for Shell {
                     changes.open_commit_dialog(window, cx)
                 })
             }))
+            .on_action(cx.listener(|this, _: &ToggleGitToolWindow, window, cx| {
+                this.toggle_git_tool_window(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &GitNewPullRequest, window, cx| {
                 this.git_tool(window, cx, |changes, window, cx| {
                     changes.new_pull_request(window, cx)
@@ -10101,6 +10113,7 @@ mod tests {
                 visual.debug_bounds("usage-provider-chip").unwrap(),
                 visual.debug_bounds("refresh-usage").unwrap(),
                 visual.debug_bounds("footer-harness-updates").unwrap(),
+                visual.debug_bounds("footer-git").unwrap(),
                 visual.debug_bounds("footer-keep-awake").unwrap(),
                 visual.debug_bounds("footer-memory").unwrap(),
                 visual.debug_bounds("footer-plugins").unwrap(),
@@ -10114,6 +10127,7 @@ mod tests {
             chip,
             refresh,
             updates,
+            git,
             keep_awake,
             memory,
             plugins,
@@ -10126,6 +10140,7 @@ mod tests {
             wide_chip,
             _,
             wide_updates,
+            wide_git,
             wide_keep_awake,
             wide_memory,
             wide_plugins,
@@ -10144,7 +10159,8 @@ mod tests {
 
         let gap = px(terminal_dock::FOOTER_GAP);
         for (left, right) in [
-            (updates, keep_awake),
+            (updates, git),
+            (git, keep_awake),
             (keep_awake, memory),
             (memory, plugins),
             (plugins, databases),
@@ -10155,6 +10171,7 @@ mod tests {
         }
         assert_eq!(actions.right(), px(1400. - 12.));
         assert_eq!(updates.size, wide_updates.size);
+        assert_eq!(git.size, wide_git.size);
         assert_eq!(keep_awake.size, wide_keep_awake.size);
         assert_eq!(memory.size, wide_memory.size);
         assert_eq!(plugins.size, wide_plugins.size);
@@ -10167,7 +10184,9 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (window, _, _) = window(cx);
         let visual = &mut gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.simulate_resize(gpui::size(px(1080.), px(600.)));
+        // Wide enough that the usage text has room to give up to the updates
+        // chip, beside the footer's other buttons.
+        visual.simulate_resize(gpui::size(px(1140.), px(600.)));
         window
             .update(visual, |shell, w, cx| {
                 shell.workspace.classic_layout = true;
@@ -10796,6 +10815,7 @@ mod tests {
                         sha: "abcdef1".into(),
                         short_sha: "abcdef1".into(),
                         subject: "Fix".into(),
+                        path: None,
                     },
                     w,
                     cx,
@@ -12915,6 +12935,7 @@ mod tests {
                         sha: "abcdef1".into(),
                         short_sha: "abcdef1".into(),
                         subject: "Fix".into(),
+                        path: None,
                     },
                     window,
                     cx,

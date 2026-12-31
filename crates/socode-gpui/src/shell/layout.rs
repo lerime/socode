@@ -907,6 +907,7 @@ impl Shell {
             )
             .map(|d| {
                 let harness = self.harness_updates_button(cx);
+                let git_tool_window = self.git_tool_window_button(cx);
                 let keep_awake = self.keep_awake_button(cx);
                 let memory = self.memory_item();
                 let plugins =
@@ -917,6 +918,7 @@ impl Shell {
                 let terminal = self.terminal_footer(cx);
                 let between = !chips.is_empty() && terminal.is_some();
                 d.children(harness)
+                    .children(git_tool_window)
                     .child(keep_awake)
                     .child(memory)
                     .children(plugins)

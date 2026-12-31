@@ -1,5 +1,6 @@
 //! GitHistoryGraph.tsx's standalone History tab: its toolbar, search and
-//! 44px rows with the swimlane graph painted per row.
+//! 44px rows with the swimlane graph painted per row. The Git tool window's
+//! Log is the same list with one-line rows, read a page at a time.
 use crate::{
     git_graph::{self, GraphCommit, NodeKind, Row, RowGraph, SWIMLANE_WIDTH},
     git_status::{GitChanged, ProjectGit},
@@ -12,10 +13,19 @@ use gpui::{
     ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions, canvas,
     div, fill, point, prelude::*, px, rgb, size, uniform_list,
 };
-use socode_core::scm::{self, HistoryCommit};
+use socode_core::scm::{self, HistoryCommit, LogQuery};
 use std::{collections::HashMap, path::PathBuf};
 
 const ROW: f32 = 44.;
+/// The Log's one-line rows.
+const LOG_ROW: f32 = 24.;
+/// How many commits the Log reads at a time.
+pub(crate) const LOG_PAGE: usize = 200;
+/// The Log reads its next page once this many rows are left below the ones
+/// on screen.
+const LOG_AHEAD: usize = 40;
+/// How many branch and tag labels a Log row shows.
+const LOG_LABELS: usize = 3;
 actions!(history, [CloseSearch]);
 
 pub(crate) fn bind(cx: &mut App) {
@@ -42,10 +52,27 @@ struct Item {
     graph: RowGraph,
 }
 
+/// The Log's state: what it reads and how far it has read.
+#[derive(Default)]
+struct Paged {
+    query: LogQuery,
+    /// Where the next page starts.
+    next: usize,
+    more: bool,
+    /// A page after the first is being read.
+    fetching: bool,
+    /// The lanes left open by the rows read so far.
+    layout: git_graph::Layout,
+    /// The author and date columns are left out.
+    narrow: bool,
+}
+
 pub(crate) struct History {
     git: Entity<ProjectGit>,
     cwd: String,
     enabled: bool,
+    /// Set for the Git tool window's Log, unset for the History tab.
+    paged: Option<Paged>,
     items: Vec<Item>,
     /// historyByCwd: a revisit opens on the last read.
     cache: HashMap<String, Vec<HistoryCommit>>,
@@ -82,6 +109,7 @@ impl History {
             git,
             cwd: String::new(),
             enabled: false,
+            paged: None,
             items: Vec::new(),
             cache: HashMap::new(),
             request: 0,
@@ -97,6 +125,67 @@ impl History {
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
+    }
+    /// The Git tool window's Log: one-line rows with no toolbar, read a
+    /// page at a time as the list is scrolled.
+    pub(crate) fn log(
+        git: Entity<ProjectGit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(git, window, cx);
+        this.paged = Some(Paged::default());
+        this
+    }
+    /// What the Log reads; a new query starts again from its first page.
+    pub(crate) fn set_query(&mut self, query: LogQuery, cx: &mut Context<Self>) {
+        self.sync_project(cx);
+        let Some(paged) = &mut self.paged else {
+            return;
+        };
+        if paged.query == query {
+            return;
+        }
+        *paged = Paged {
+            query,
+            narrow: paged.narrow,
+            ..Paged::default()
+        };
+        self.items.clear();
+        self.selected = None;
+        self.filter();
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.load(cx);
+        cx.notify();
+    }
+    pub(crate) fn query(&self) -> Option<&LogQuery> {
+        self.paged.as_ref().map(|paged| &paged.query)
+    }
+    /// A tall, narrow Log keeps only the graph and the subjects.
+    pub(crate) fn set_narrow(&mut self, narrow: bool, cx: &mut Context<Self>) {
+        if let Some(paged) = &mut self.paged
+            && paged.narrow != narrow
+        {
+            paged.narrow = narrow;
+            cx.notify();
+        }
+    }
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load(cx);
+    }
+    pub(crate) fn loading(&self) -> bool {
+        self.loading
+    }
+    /// The commit the Log has selected, if it is among the rows read.
+    pub(crate) fn selected_commit(&self) -> Option<&HistoryCommit> {
+        let sha = self.selected.as_deref()?;
+        self.items
+            .iter()
+            .map(|item| &item.commit)
+            .find(|commit| commit.sha == sha)
+    }
+    fn row_height(&self) -> f32 {
+        if self.paged.is_some() { LOG_ROW } else { ROW }
     }
     pub(crate) fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let was = self.enabled;
@@ -133,6 +222,14 @@ impl History {
         self.query.clear();
         self.search
             .update(cx, |s, cx| s.set_text(String::new(), cx));
+        // Another checkout's branches and files mean nothing here.
+        if let Some(paged) = &mut self.paged {
+            *paged = Paged {
+                narrow: paged.narrow,
+                ..Paged::default()
+            };
+            self.selected = None;
+        }
         let cached = self.cache.get(&self.cwd).cloned().unwrap_or_default();
         self.set_commits(cached);
         cx.notify();
@@ -151,9 +248,21 @@ impl History {
         self.error = None;
         let cwd = self.cwd.clone();
         let path = PathBuf::from(&cwd);
-        let work = cx
-            .background_executor()
-            .spawn(async move { scm::history(&path, Some(200)) });
+        // The Log reads again as far as it had read, so a refresh does not
+        // take away the rows on screen.
+        let paged = self.paged.as_ref().map(|paged| {
+            (
+                paged.query.clone(),
+                self.items.len().clamp(LOG_PAGE, scm::LOG_PAGE_MAX),
+            )
+        });
+        let work = cx.background_executor().spawn(async move {
+            match paged {
+                Some((query, limit)) => scm::log_page(&path, &query, 0, limit)
+                    .map(|page| (page.commits, page.next, page.more, Some(limit))),
+                None => scm::history(&path, Some(200)).map(|h| (h.commits, 0, false, None)),
+            }
+        });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -161,17 +270,32 @@ impl History {
                     return;
                 }
                 this.loading = false;
+                // This read started after any next page was asked for, so
+                // that page's answer is dropped: it may be asked for again.
+                if let Some(paged) = &mut this.paged {
+                    paged.fetching = false;
+                }
                 match result {
-                    Ok(history) => {
-                        let same = this.items.len() == history.commits.len()
-                            && this
-                                .items
-                                .iter()
-                                .zip(&history.commits)
-                                .all(|(a, b)| &a.commit == b);
+                    Ok((commits, next, more, limit)) => {
+                        let starts_alike =
+                            this.items.iter().zip(&commits).all(|(a, b)| &a.commit == b);
+                        // The Log's rows read past the most one page may
+                        // hold stay while the rows before them are as they
+                        // were.
+                        let same = starts_alike
+                            && (this.items.len() == commits.len()
+                                || limit.is_some_and(|limit| {
+                                    this.items.len() > commits.len() && commits.len() == limit
+                                }));
                         if !same {
-                            this.cache.insert(cwd, history.commits.clone());
-                            this.set_commits(history.commits);
+                            if this.paged.is_none() {
+                                this.cache.insert(cwd, commits.clone());
+                            }
+                            this.set_commits(commits);
+                            if let Some(paged) = &mut this.paged {
+                                paged.next = next;
+                                paged.more = more;
+                            }
                         }
                     }
                     Err(error) => this.error = Some(error),
@@ -182,29 +306,57 @@ impl History {
         .detach();
         cx.notify();
     }
+    /// Reads the Log's next page and adds its rows below the ones read.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        let Some(paged) = &mut self.paged else {
+            return;
+        };
+        if !paged.more || paged.fetching || self.loading {
+            return;
+        }
+        paged.fetching = true;
+        let (query, skip) = (paged.query.clone(), paged.next);
+        let request = self.request;
+        let path = PathBuf::from(&self.cwd);
+        let work = cx
+            .background_executor()
+            .spawn(async move { scm::log_page(&path, &query, skip, LOG_PAGE) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                // A newer read started the Log again from its first page.
+                if this.request != request {
+                    return;
+                }
+                let Some(paged) = &mut this.paged else {
+                    return;
+                };
+                paged.fetching = false;
+                match result {
+                    Ok(page) => {
+                        paged.next = page.next;
+                        paged.more = page.more;
+                        let rows = items(&mut paged.layout, page.commits, LOG_ROW);
+                        this.items.extend(rows);
+                        this.filter();
+                    }
+                    Err(error) => {
+                        paged.more = false;
+                        this.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn set_commits(&mut self, commits: Vec<HistoryCommit>) {
-        let graph: Vec<GraphCommit> = commits
-            .iter()
-            .map(|c| GraphCommit {
-                sha: c.sha.clone(),
-                parents: c.parents.clone(),
-                head: c.head,
-                refs: c
-                    .refs
-                    .iter()
-                    .map(|r| (r.name.clone(), r.kind.clone()))
-                    .collect(),
-            })
-            .collect();
-        let rows = git_graph::layout(&graph);
-        self.items = commits
-            .into_iter()
-            .zip(rows)
-            .map(|(commit, row)| {
-                let graph = git_graph::row_graph(&row, ROW);
-                Item { commit, row, graph }
-            })
-            .collect();
+        let mut layout = git_graph::Layout::default();
+        self.items = items(&mut layout, commits, self.row_height());
+        if let Some(paged) = &mut self.paged {
+            paged.layout = layout;
+            paged.fetching = false;
+        }
         self.filter();
     }
     fn filter(&mut self) {
@@ -360,7 +512,144 @@ impl History {
             })
     }
 
-    fn row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    /// What went wrong reading the Log, which has no toolbar to show it.
+    fn log_error(&self) -> Option<impl IntoElement + use<>> {
+        let error = self.error.clone()?;
+        Some(
+            div()
+                .id("history-error")
+                .role(Role::Alert)
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(stroke())
+                .px_3()
+                .py_2()
+                .text_size(px(11.))
+                .text_color(rgb(RED_400))
+                .child(error),
+        )
+    }
+
+    /// A Log row: the graph, the subject with its branch and tag labels,
+    /// the author and the date on one line.
+    fn log_row(&self, ix: usize, paged: &Paged, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let item = &self.items[ix];
+        let commit = &item.commit;
+        let active = self.selected.as_deref() == Some(commit.sha.as_str());
+        let hovered = self.hovered == Some(ix);
+        // Commits a filter left out break the lines between the rest.
+        let filtered = paged.query.filtered();
+        let head = item.row.kind == NodeKind::Head;
+        let graph = item.graph.clone();
+        let width = if filtered {
+            SWIMLANE_WIDTH * 2.
+        } else {
+            graph.width
+        };
+        let labels = &item.row.refs;
+        let more = labels.len().saturating_sub(LOG_LABELS);
+        let title: SharedString = format!("{} {}", commit.short_sha, commit.subject).into();
+        let selector = commit.sha.clone();
+        div()
+            .id(("history-row", ix))
+            .debug_selector(move || format!("log-row:{selector}"))
+            .role(Role::Button)
+            .aria_label(title)
+            .aria_selected(active)
+            .h(px(LOG_ROW))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .pl_1()
+            .pr_3()
+            .gap_2()
+            .text_size(px(12.))
+            .text_color(content(if active { 1. } else { 0.85 }))
+            .when(active, |d| d.bg(selection()))
+            .when(!active, |d| d.hover(|s| s.bg(content(0.05))))
+            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                let next = if *hovering {
+                    Some(ix)
+                } else if this.hovered == Some(ix) {
+                    None
+                } else {
+                    this.hovered
+                };
+                if next != this.hovered {
+                    this.hovered = next;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.select(ix, cx)))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        paint_graph(&graph, bounds, filtered, head, active, hovered, window)
+                    },
+                )
+                .w(px(width))
+                .h(px(LOG_ROW))
+                .flex_shrink_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(head, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(if commit.subject.is_empty() {
+                                commit.short_sha.clone()
+                            } else {
+                                commit.subject.clone()
+                            }),
+                    )
+                    .children(labels.iter().take(LOG_LABELS).map(ref_pill))
+                    .when(more > 0, |d| {
+                        d.child(
+                            div()
+                                .ml_1()
+                                .flex_shrink_0()
+                                .text_size(px(10.))
+                                .text_color(content(0.45))
+                                .child(format!("+{more}")),
+                        )
+                    }),
+            )
+            .when(!paged.narrow, |d| {
+                d.child(
+                    div()
+                        .w(px(132.))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(content(0.55))
+                        .child(commit.author.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(108.))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(content(0.45))
+                        .children(log_date(commit.timestamp)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn row(&self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if let Some(paged) = &self.paged {
+            return self.log_row(ix, paged, cx);
+        }
         let item = &self.items[ix];
         let commit = &item.commit;
         let active = self.selected.as_deref() == Some(commit.sha.as_str());
@@ -486,7 +775,35 @@ impl History {
                             ),
                     ),
             )
+            .into_any_element()
     }
+}
+
+/// The rows of `commits`, their lanes carried on from the rows `layout` has
+/// already laid out.
+fn items(layout: &mut git_graph::Layout, commits: Vec<HistoryCommit>, height: f32) -> Vec<Item> {
+    let graph: Vec<GraphCommit> = commits
+        .iter()
+        .map(|c| GraphCommit {
+            sha: c.sha.clone(),
+            parents: c.parents.clone(),
+            head: c.head,
+            refs: c
+                .refs
+                .iter()
+                .map(|r| (r.name.clone(), r.kind.clone()))
+                .collect(),
+        })
+        .collect();
+    let rows = layout.extend(&graph);
+    commits
+        .into_iter()
+        .zip(rows)
+        .map(|(commit, row)| {
+            let graph = git_graph::row_graph(&row, height);
+            Item { commit, row, graph }
+        })
+        .collect()
 }
 
 /// HistoryToolbar's 24px actions: 50% ink, 5% hover.
@@ -561,6 +878,22 @@ fn short_date(timestamp: i64) -> Option<String> {
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     Some(format!("{} {}", MONTHS[date.month0() as usize], date.day()))
+}
+
+/// The Log's date column: the time for today's commits, the day and time
+/// within this year, the day and year before it.
+fn log_date(timestamp: i64) -> Option<String> {
+    use chrono::{Datelike, Local, TimeZone};
+    let date = Local.timestamp_opt(timestamp, 0).single()?;
+    let now = Local::now();
+    let format = if date.date_naive() == now.date_naive() {
+        "Today %H:%M"
+    } else if date.year() == now.year() {
+        "%b %-d, %H:%M"
+    } else {
+        "%b %-d, %Y"
+    };
+    Some(date.format(format).to_string())
 }
 
 /// `color-mix(in oklab, color 70%, content)`: the detailed rows' softened ink.
@@ -695,9 +1028,15 @@ impl Render for History {
         } else if self.error.is_some() && self.items.is_empty() {
             None
         } else if self.items.is_empty() {
+            let narrowed = self
+                .paged
+                .as_ref()
+                .is_some_and(|paged| paged.query != LogQuery::default());
             Some((
                 if self.loading {
                     "Loading history…"
+                } else if narrowed {
+                    "No matching commits"
                 } else {
                     "No commits yet"
                 },
@@ -721,7 +1060,10 @@ impl Render for History {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.toolbar(cx))
+            .map(|d| match self.paged {
+                None => d.child(self.toolbar(cx)),
+                Some(_) => d.children(self.log_error()),
+            })
             .map(|d| match empty {
                 Some((text, centred)) => d.child(
                     div()
@@ -736,9 +1078,16 @@ impl Render for History {
                 None => d.child(
                     uniform_list("history-rows", list_len, move |range, _, cx| {
                         entity.update(cx, |this, cx| {
+                            // The Log reads on as its last rows come near.
+                            if this.paged.as_ref().is_some_and(|paged| paged.more)
+                                && range.end + LOG_AHEAD >= this.visible.len()
+                            {
+                                let log = cx.entity();
+                                cx.defer(move |cx| log.update(cx, |this, cx| this.load_more(cx)));
+                            }
                             range
                                 .filter_map(|i| this.visible.get(i).copied())
-                                .map(|ix| this.row(ix, cx).into_any_element())
+                                .map(|ix| this.row(ix, cx))
                                 .collect::<Vec<_>>()
                         })
                     })
@@ -754,6 +1103,40 @@ impl History {
     #[allow(dead_code)]
     fn reveal(&self, ix: usize) {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+    }
+}
+
+#[cfg(test)]
+impl History {
+    /// The subjects of the rows read, top to bottom.
+    pub(crate) fn subjects(&self) -> Vec<String> {
+        (self.items.iter())
+            .map(|item| item.commit.subject.clone())
+            .collect()
+    }
+    /// There are commits after the rows read.
+    pub(crate) fn more(&self) -> bool {
+        self.paged.as_ref().is_some_and(|paged| paged.more)
+    }
+    pub(crate) fn scroll_to(&self, ix: usize) {
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Top);
+    }
+    /// The lanes of the rows read: their graph, as far as layout goes.
+    pub(crate) fn lanes(&self) -> Vec<git_graph::Row> {
+        self.items.iter().map(|item| item.row.clone()).collect()
+    }
+    /// The commits read, as the graph is given them.
+    pub(crate) fn graph_commits(&self) -> Vec<GraphCommit> {
+        (self.items.iter())
+            .map(|item| GraphCommit {
+                sha: item.commit.sha.clone(),
+                parents: item.commit.parents.clone(),
+                head: item.commit.head,
+                refs: (item.commit.refs.iter())
+                    .map(|r| (r.name.clone(), r.kind.clone()))
+                    .collect(),
+            })
+            .collect()
     }
 }
 

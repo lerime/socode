@@ -6,6 +6,7 @@ mod clone;
 mod conflict;
 mod ignore;
 mod landing;
+mod log;
 mod pull_request;
 mod review;
 pub(crate) mod shell;
@@ -39,6 +40,9 @@ pub use conflict::{
 };
 pub use ignore::ignore_locally;
 pub use landing::{commit_info, CommitInfo, CommitRef, Landing};
+pub use log::{
+    commit_details, log_page, refs, CommitDetails, LogPage, LogQuery, RefEntry, Refs, LOG_PAGE_MAX,
+};
 pub(crate) use pull_request::github_enterprise_authenticated;
 pub use pull_request::{
     pr_apply_metadata, pr_base_ref, pr_branch_check, pr_branches, pr_candidates, pr_fetch,
@@ -134,6 +138,9 @@ pub struct HistoryCommit {
     pub short_sha: String,
     pub parents: Vec<String>,
     pub author: String,
+    /// Absent from older remote hosts.
+    #[serde(default)]
+    pub author_email: String,
     pub timestamp: i64,
     pub subject: String,
     pub refs: Vec<HistoryRef>,
@@ -1048,7 +1055,7 @@ fn history_for(root: &Path, limit: Option<u32>) -> Result<History, String> {
         "--decorate=short".to_string(),
         "--max-count".to_string(),
         count,
-        "--format=%H%x00%h%x00%P%x00%an%x00%at%x00%D%x00%s%x1e".to_string(),
+        "--format=%H%x00%h%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s%x1e".to_string(),
     ];
     args.extend(tips);
     let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1082,6 +1089,9 @@ fn parse_history_log(text: &str, head: Option<&str>, remotes: &[String]) -> Vec<
         let Some(author) = fields.next() else {
             continue;
         };
+        let Some(author_email) = fields.next() else {
+            continue;
+        };
         let Some(timestamp) = fields.next() else {
             continue;
         };
@@ -1102,6 +1112,7 @@ fn parse_history_log(text: &str, head: Option<&str>, remotes: &[String]) -> Vec<
             },
             parents: parents.split_whitespace().map(str::to_string).collect(),
             author: author.to_string(),
+            author_email: author_email.to_string(),
             timestamp: timestamp.parse().unwrap_or(0),
             subject: subject.to_string(),
             refs,

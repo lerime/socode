@@ -328,13 +328,14 @@ fn parse_decorations_classifies_head_local_remote_and_tags() {
 
 #[test]
 fn parse_history_log_reads_records() {
-    let text = "aaaa\0aa\0bbbb cccc\0Ann\x001700000000\0HEAD -> main\0Merge it\x1e\n\
-                bbbb\0\0\0Bob\0bad\0\0\x1e\nshort\0record\x1e";
+    let text = "aaaa\0aa\0bbbb cccc\0Ann\0ann@test\x001700000000\0HEAD -> main\0Merge it\x1e\n\
+                bbbb\0\0\0Bob\0\0bad\0\0\x1e\nshort\0record\x1e";
     let commits = parse_history_log(text, Some("aaaa"), &[]);
     assert_eq!(commits.len(), 2);
     assert_eq!(commits[0].parents, ["bbbb", "cccc"]);
     assert_eq!(commits[0].timestamp, 1_700_000_000);
     assert_eq!(commits[0].subject, "Merge it");
+    assert_eq!(commits[0].author_email, "ann@test");
     assert!(commits[0].head);
     assert_eq!(commits[1].short_sha, "bbbb");
     assert_eq!(commits[1].timestamp, 0);

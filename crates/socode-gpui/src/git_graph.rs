@@ -91,135 +91,178 @@ fn current_ref_ids(commits: &[GraphCommit]) -> (Option<String>, Option<String>) 
         remote.map(|(n, k)| ref_id(n, k)),
     )
 }
-/// Ordered as the TS `Map`: insertion order, colorless entries kept.
-fn build_color_map(commits: &[GraphCommit]) -> HashMap<String, Option<u32>> {
-    let mut map = HashMap::new();
-    let (local, remote) = current_ref_ids(commits);
-    if let Some(local) = local {
-        map.insert(local, Some(HISTORY_ITEM_REF_COLOR));
-        if let Some(remote) = remote {
-            map.insert(remote, Some(HISTORY_ITEM_REMOTE_REF_COLOR));
+/// Swimlanes for a log that arrives a page at a time: what one page leaves
+/// open (its last row's lanes, the next lane colour, the current branch's
+/// labels) is where the next page starts, so appending never lays out the
+/// rows before it again.
+///
+/// Pages give the same rows as one pass over the whole list, but for one
+/// colour: a merged-in parent takes the current branch's colour only when
+/// it is in the same page as its merge, and a palette colour otherwise.
+#[derive(Default)]
+pub(crate) struct Layout {
+    colors: HashMap<String, Option<u32>>,
+    current_local: Option<String>,
+    current_remote: Option<String>,
+    color_index: Option<usize>,
+    output: Vec<Swimlane>,
+}
+impl Layout {
+    /// The current branch and its upstream get their colours from the page
+    /// that has HEAD; every other label is known but colourless.
+    fn learn_colors(&mut self, commits: &[GraphCommit]) {
+        if self.current_local.is_none() {
+            let (local, remote) = current_ref_ids(commits);
+            if let Some(local) = &local {
+                self.colors
+                    .insert(local.clone(), Some(HISTORY_ITEM_REF_COLOR));
+                if let Some(remote) = &remote {
+                    self.colors
+                        .insert(remote.clone(), Some(HISTORY_ITEM_REMOTE_REF_COLOR));
+                }
+            }
+            (self.current_local, self.current_remote) = (local, remote);
+        }
+        for commit in commits {
+            for (name, kind) in &commit.refs {
+                self.colors.entry(ref_id(name, kind)).or_insert(None);
+            }
         }
     }
-    for commit in commits {
-        for (name, kind) in &commit.refs {
-            map.entry(ref_id(name, kind)).or_insert(None);
-        }
-    }
-    map
 }
 fn label_color(refs: &[(String, String)], map: &HashMap<String, Option<u32>>) -> Option<u32> {
     refs.iter()
         .find_map(|(name, kind)| map.get(&ref_id(name, kind)).copied().flatten())
 }
 
-/// Assign swimlanes for `git log --topo-order` (newest first).
+/// Assign swimlanes for `git log --topo-order` (newest first) in one pass:
+/// what laying the same commits out in pages is held to.
+#[cfg(test)]
 pub(crate) fn layout(commits: &[GraphCommit]) -> Vec<Row> {
-    let colors = build_color_map(commits);
-    let (current_local, current_remote) = current_ref_ids(commits);
-    let by_sha: HashMap<&str, &GraphCommit> = commits.iter().map(|c| (c.sha.as_str(), c)).collect();
-    let mut color_index: isize = -1;
-    let mut rows: Vec<Row> = Vec::with_capacity(commits.len());
-    for commit in commits {
-        let kind = if commit.head {
-            NodeKind::Head
-        } else {
-            NodeKind::Node
-        };
-        let input = rows.last().map(|r| r.output.clone()).unwrap_or_default();
-        let mut output = Vec::new();
-        let parent_ids: Vec<String> = commit
-            .parents
-            .iter()
-            .filter(|p| !p.is_empty())
-            .cloned()
-            .collect();
-        let mut first_parent_added = false;
-        if !parent_ids.is_empty() {
-            for node in &input {
-                if node.id == commit.sha {
-                    if !first_parent_added {
-                        output.push(Swimlane {
-                            id: parent_ids[0].clone(),
-                            color: label_color(&commit.refs, &colors).unwrap_or(node.color),
-                        });
-                        first_parent_added = true;
-                    }
-                    continue;
-                }
-                output.push(node.clone());
-            }
-        }
-        for (i, parent) in parent_ids
-            .iter()
-            .enumerate()
-            .skip(usize::from(first_parent_added))
-        {
-            let color = if i == 0 {
-                label_color(&commit.refs, &colors)
+    Layout::default().extend(commits)
+}
+
+impl Layout {
+    /// The rows of the next page of the log, joined to the rows before it.
+    pub(crate) fn extend(&mut self, commits: &[GraphCommit]) -> Vec<Row> {
+        self.learn_colors(commits);
+        let colors = &self.colors;
+        let (current_local, current_remote) = (&self.current_local, &self.current_remote);
+        let by_sha: HashMap<&str, &GraphCommit> =
+            commits.iter().map(|c| (c.sha.as_str(), c)).collect();
+        let mut color_index = self.color_index;
+        let mut rows: Vec<Row> = Vec::with_capacity(commits.len());
+        let carried = std::mem::take(&mut self.output);
+        for commit in commits {
+            let kind = if commit.head {
+                NodeKind::Head
             } else {
-                by_sha
-                    .get(parent.as_str())
-                    .and_then(|p| label_color(&p.refs, &colors))
+                NodeKind::Node
             };
-            let color = color.unwrap_or_else(|| {
-                color_index = (color_index + 1).rem_euclid(COLOR_REGISTRY.len() as isize);
-                COLOR_REGISTRY[color_index as usize]
-            });
-            output.push(Swimlane {
-                id: parent.clone(),
-                color,
+            let input = match rows.last() {
+                Some(row) => row.output.clone(),
+                None => carried.clone(),
+            };
+            let mut output = Vec::new();
+            let parent_ids: Vec<String> = commit
+                .parents
+                .iter()
+                .filter(|p| !p.is_empty())
+                .cloned()
+                .collect();
+            let mut first_parent_added = false;
+            if !parent_ids.is_empty() {
+                for node in &input {
+                    if node.id == commit.sha {
+                        if !first_parent_added {
+                            output.push(Swimlane {
+                                id: parent_ids[0].clone(),
+                                color: label_color(&commit.refs, colors).unwrap_or(node.color),
+                            });
+                            first_parent_added = true;
+                        }
+                        continue;
+                    }
+                    output.push(node.clone());
+                }
+            }
+            for (i, parent) in parent_ids
+                .iter()
+                .enumerate()
+                .skip(usize::from(first_parent_added))
+            {
+                let color = if i == 0 {
+                    label_color(&commit.refs, colors)
+                } else {
+                    by_sha
+                        .get(parent.as_str())
+                        .and_then(|p| label_color(&p.refs, colors))
+                };
+                let color = color.unwrap_or_else(|| {
+                    let next = color_index.map_or(0, |ix| (ix + 1) % COLOR_REGISTRY.len());
+                    color_index = Some(next);
+                    COLOR_REGISTRY[next]
+                });
+                output.push(Swimlane {
+                    id: parent.clone(),
+                    color,
+                });
+            }
+            let circle_index = input
+                .iter()
+                .position(|n| n.id == commit.sha)
+                .unwrap_or(input.len());
+            let mut refs: Vec<GraphRef> = commit
+                .refs
+                .iter()
+                .map(|(name, kind)| {
+                    let id = ref_id(name, kind);
+                    let color = match colors.get(&id) {
+                        Some(Some(color)) => Some(*color),
+                        Some(None) => Some(
+                            output
+                                .get(circle_index)
+                                .or_else(|| input.get(circle_index))
+                                .map_or(FALLBACK, |lane| lane.color),
+                        ),
+                        None => None,
+                    };
+                    GraphRef {
+                        name: name.clone(),
+                        kind: kind.clone(),
+                        color,
+                    }
+                })
+                .collect();
+            let order = |r: &GraphRef| {
+                let id = ref_id(&r.name, &r.kind);
+                if current_local.as_ref() == Some(&id) {
+                    1
+                } else if current_remote.as_ref() == Some(&id) {
+                    2
+                } else if r.color.is_some() {
+                    4
+                } else {
+                    99
+                }
+            };
+            refs.sort_by_key(order);
+            rows.push(Row {
+                sha: commit.sha.clone(),
+                parent_ids,
+                kind,
+                input,
+                output,
+                refs,
             });
         }
-        let circle_index = input
-            .iter()
-            .position(|n| n.id == commit.sha)
-            .unwrap_or(input.len());
-        let mut refs: Vec<GraphRef> = commit
-            .refs
-            .iter()
-            .map(|(name, kind)| {
-                let id = ref_id(name, kind);
-                let color = match colors.get(&id) {
-                    Some(Some(color)) => Some(*color),
-                    Some(None) => Some(
-                        output
-                            .get(circle_index)
-                            .or_else(|| input.get(circle_index))
-                            .map_or(FALLBACK, |lane| lane.color),
-                    ),
-                    None => None,
-                };
-                GraphRef {
-                    name: name.clone(),
-                    kind: kind.clone(),
-                    color,
-                }
-            })
-            .collect();
-        let order = |r: &GraphRef| {
-            let id = ref_id(&r.name, &r.kind);
-            if current_local.as_ref() == Some(&id) {
-                1
-            } else if current_remote.as_ref() == Some(&id) {
-                2
-            } else if r.color.is_some() {
-                4
-            } else {
-                99
-            }
+        self.color_index = color_index;
+        self.output = match rows.last() {
+            Some(row) => row.output.clone(),
+            None => carried,
         };
-        refs.sort_by_key(order);
-        rows.push(Row {
-            sha: commit.sha.clone(),
-            parent_ids,
-            kind,
-            input,
-            output,
-            refs,
-        });
+        rows
     }
-    rows
 }
 
 /// One row of graph paths and circles. Taller rows extend lanes above and
@@ -515,6 +558,72 @@ mod tests {
         assert!(m.paths[0].d.contains("A 11 11 0 0 1 22 33 V 44"));
         let join = row_graph(&rows[3], 44.);
         assert!(join.paths[0].d.contains("M 22 0 V 11 A 11 11 0 0 1 11 22"));
+    }
+    /// A log with a merge, a fork, a lane that shifts and a second root.
+    fn tangled() -> Vec<GraphCommit> {
+        vec![
+            c("M", &["A", "F"]),
+            c("C", &["X"]),
+            c("A", &["B"]),
+            c("N", &["F", "C2"]),
+            c("F", &["B"]),
+            c("C2", &["B"]),
+            c("B", &["R"]),
+            c("X", &["R"]),
+            c("R", &[]),
+            c("Z", &["Y"]),
+            c("Y", &[]),
+        ]
+    }
+    fn paged(commits: &[GraphCommit], page: usize) -> Vec<Row> {
+        let mut layout = Layout::default();
+        commits
+            .chunks(page)
+            .flat_map(|chunk| layout.extend(chunk))
+            .collect()
+    }
+    #[test]
+    fn pages_lay_out_as_one_pass_does() {
+        let commits = tangled();
+        let whole = layout(&commits);
+        for page in 1..=commits.len() {
+            assert_eq!(paged(&commits, page), whole, "pages of {page}");
+        }
+        // The current branch keeps its colour, and its label, on later pages.
+        let mut commits = tangled();
+        commits[0] = with_ref(commits[0].clone(), "main", true);
+        commits[0]
+            .refs
+            .push(("origin/main".into(), "remote".into()));
+        commits[6].refs.push(("old".into(), "local".into()));
+        let whole = layout(&commits);
+        assert_eq!(whole[0].output[0].color, HISTORY_ITEM_REF_COLOR);
+        assert_eq!(whole[0].refs[1].color, Some(HISTORY_ITEM_REMOTE_REF_COLOR));
+        for page in 1..=commits.len() {
+            assert_eq!(paged(&commits, page), whole, "pages of {page}");
+        }
+        // An empty page changes nothing.
+        let mut layout = Layout::default();
+        let first = layout.extend(&commits[..4]);
+        assert!(layout.extend(&[]).is_empty());
+        let rest = layout.extend(&commits[4..]);
+        assert_eq!([first, rest].concat(), whole);
+    }
+    #[test]
+    fn a_merged_current_branch_on_a_later_page_takes_a_palette_colour() {
+        // The one difference pages make: `B`, the current branch, is merged
+        // by `M` but arrives a page later.
+        let commits = vec![
+            c("M", &["A", "B"]),
+            c("A", &[]),
+            with_ref(c("B", &[]), "main", true),
+        ];
+        assert_eq!(layout(&commits)[0].output[1].color, HISTORY_ITEM_REF_COLOR);
+        assert_eq!(paged(&commits, 2)[0].output[1].color, COLOR_REGISTRY[1]);
+        assert_eq!(
+            paged(&commits, 2)[2].refs[0].color,
+            Some(HISTORY_ITEM_REF_COLOR)
+        );
     }
     #[test]
     fn linear_merge_and_join_paths() {

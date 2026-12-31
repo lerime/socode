@@ -880,6 +880,12 @@ impl DiffView {
         }
     }
 
+    /// The file the review was opened on.
+    #[cfg(test)]
+    pub(crate) fn focused_file(&self) -> Option<&str> {
+        self.focus_id.as_deref()
+    }
+
     /// Scrolls to a file and opens it, even when it is the one already focused.
     pub(crate) fn reveal_file(&mut self, id: SharedString, cx: &mut Context<Self>) {
         self.focus_id = Some(id.clone());

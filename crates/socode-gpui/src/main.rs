@@ -63,6 +63,7 @@ mod git_cache;
 mod git_graph;
 mod git_picker;
 mod git_status;
+mod git_tool_window;
 mod github_account;
 mod gpu_trim;
 #[cfg(target_os = "macos")]

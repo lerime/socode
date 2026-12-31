@@ -269,6 +269,9 @@ impl Shell {
         add("Terminal", "Split Terminal", "terminal", || {
             Box::new(SplitTerminal)
         });
+        add("Git", "Toggle Tool Window", "git-branch", || {
+            Box::new(ToggleGitToolWindow)
+        });
         add("Git", "Commit…", "git-commit", || Box::new(GitCommit));
         add("Git", "New Pull Request…", "git-pull-request", || {
             Box::new(GitNewPullRequest)

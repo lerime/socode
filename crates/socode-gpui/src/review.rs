@@ -48,11 +48,15 @@ pub(crate) enum ReviewTab {
         path: Option<String>,
         staged: Option<bool>,
     },
+    /// A commit's changes, opened at one of its files when the Log names it.
     Commit {
         cwd: String,
         sha: String,
         short_sha: String,
         subject: String,
+        /// The file to open at, relative to the repository's folder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
     },
     /// SessionChangesDiff: a session's recorded turn, focused on one file.
     Session {
@@ -614,6 +618,9 @@ impl ReviewPane {
                     ReviewTab::Changes { staged: b, .. }
                 ) if a == b
             ) && matches!(tab, ReviewTab::Changes { .. } | ReviewTab::Session { .. });
+            // A commit never reads again, so a commit opened at another of
+            // its files is only shown at that one.
+            let refocus = matches!(tab, ReviewTab::Commit { .. }) && self.sources[ix].tab != tab;
             self.sources[ix].tab = tab;
             if reload {
                 self.sources[ix].cancel();
@@ -621,6 +628,9 @@ impl ReviewPane {
                 self.sources[ix].loaded.clear();
             }
             self.state.active = ix;
+            if refocus {
+                self.publish(cx);
+            }
             if self.sources[ix].editor_mode
                 && let Some(editor) = &self.sources[ix].editor
                 && editor.read(cx).show_diff
@@ -1180,10 +1190,21 @@ impl ReviewPane {
                                 }
                                 entries
                             }
-                            ReviewTab::Commit { .. } => files
-                                .iter()
-                                .map(|f| (f.relative.clone(), None, f.clone()))
-                                .collect(),
+                            ReviewTab::Commit { path, .. } => {
+                                let mut entries: Vec<_> = files
+                                    .iter()
+                                    .map(|f| (f.relative.clone(), None, f.clone()))
+                                    .collect();
+                                // The focused file loads first.
+                                if let Some(at) = path
+                                    .as_ref()
+                                    .and_then(|p| entries.iter().position(|e| &e.2.relative == p))
+                                {
+                                    let focused = entries.remove(at);
+                                    entries.insert(0, focused);
+                                }
+                                entries
+                            }
                             ReviewTab::Session { path, .. } => {
                                 let mut entries: Vec<_> = files
                                     .iter()
@@ -1507,7 +1528,15 @@ impl ReviewPane {
                     files.len()
                 },
             ),
-            ReviewTab::Commit { .. } => (None, models.len()),
+            ReviewTab::Commit { path, .. } => (
+                path.as_ref().and_then(|p| {
+                    files
+                        .iter()
+                        .find(|f| &f.relative == p)
+                        .map(|f| SharedString::from(f.relative.clone()))
+                }),
+                models.len(),
+            ),
             ReviewTab::Session { path, .. } => (
                 path.as_ref().and_then(|p| {
                     files
@@ -2408,6 +2437,72 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_commit_opens_at_the_file_it_names_and_again_at_another(cx: &mut gpui::TestAppContext) {
+        let repo = Repo::new();
+        repo.git(&["commit", "-am", "edit"]);
+        let cwd = repo.cwd();
+        let sha = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo.0)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let git = cx.new(|cx| ProjectGit::new(cwd.clone(), cx));
+        cx.run_until_parked();
+        let tab = |path: Option<&str>| ReviewTab::Commit {
+            cwd: cwd.clone(),
+            sha: sha.clone(),
+            short_sha: sha[..7].to_owned(),
+            subject: "edit".into(),
+            path: path.map(str::to_owned),
+        };
+        let pane = cx.new(|cx| ReviewPane::new(git.clone(), Default::default(), cx));
+        pane.update(cx, |pane, cx| {
+            pane.open(tab(Some("b.txt")), cx);
+            pane.set_visible(true, cx);
+        });
+        cx.run_until_parked();
+        let (view, a) = pane.read_with(cx, |pane, cx| {
+            let source = &pane.sources[0];
+            assert!(source.complete);
+            assert_eq!(source.view.read(cx).focused_file(), Some("b.txt"));
+            (source.view.clone(), source.loaded["a.txt"].clone())
+        });
+
+        // The same commit at another file: the same tab, nothing read again.
+        pane.update(cx, |pane, cx| pane.open(tab(Some("a.txt")), cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.sources.len(), 1);
+            let source = &pane.sources[0];
+            assert_eq!(source.view, view);
+            assert!(Arc::ptr_eq(&source.loaded["a.txt"], &a));
+            assert_eq!(source.view.read(cx).focused_file(), Some("a.txt"));
+        });
+
+        // A commit opened from the graph names no file.
+        pane.update(cx, |pane, cx| pane.open(tab(None), cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |pane, cx| {
+            assert_eq!(pane.sources.len(), 1);
+            assert_eq!(pane.sources[0].view.read(cx).focused_file(), None);
+        });
+    }
+
+    #[test]
+    fn a_commit_tab_saved_before_it_could_name_a_file_still_loads() {
+        let saved = r#"{"type":"commit","cwd":"/r","sha":"abc","short_sha":"abc","subject":"s"}"#;
+        let tab: ReviewTab = serde_json::from_str(saved).unwrap();
+        assert!(matches!(&tab, ReviewTab::Commit { path: None, .. }));
+        assert_eq!(serde_json::to_string(&tab).unwrap(), saved);
+    }
+
+    #[gpui::test]
     fn closed_diff_cache_is_scoped_and_bounded(cx: &mut gpui::TestAppContext) {
         let git = cx.new(|cx| ProjectGit::new("~".into(), cx));
         let pane = cx.new(|cx| ReviewPane::new(git.clone(), Default::default(), cx));
@@ -2416,6 +2511,7 @@ mod tests {
             short_sha: sha.clone(),
             sha,
             subject: "Test".into(),
+            path: None,
         };
         pane.update(cx, |pane, cx| {
             for i in 0..=MAX_CACHED_SOURCES {
@@ -2445,7 +2541,8 @@ mod tests {
                         cwd: "/other-worktree".into(),
                         sha: "2".into(),
                         short_sha: "2".into(),
-                        subject: "Test".into()
+                        subject: "Test".into(),
+                        path: None,
                     }
                 ));
             });

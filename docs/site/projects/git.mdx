@@ -105,6 +105,12 @@ Choose **Commit Merge** or **Continue Rebase**. The window's abort button takes 
 
 The **History** tab shows the commit graph with a search field. Click a commit to see its message and files.
 
+For the whole repository, click **Git** in the footer or choose **Git → Toggle Git Tool Window**. The log opens as a tab of the terminal dock, in three columns:
+
+- On the left, **HEAD (Current Branch)**, then the local and remote branches and the tags. Click one to see its log, and type in **Branch or tag** to find one.
+- In the middle, the commit graph with each commit's subject, labels, author and date. Filter it by text or hash (with **Regex** and **Match case**), user, date and paths. Older commits load as you scroll.
+- On the right, the selected commit's files as a folder tree and, below it, the full message, hash, author, date and the branches that contain the commit. Click a file to open its diff for that commit.
+
 For a single file, right-click in the editor and open **Git**:
 
 - **Annotate with Git Blame** shows who last changed each line. Right-click the column for that commit's diff, or for **Annotate Previous Revision**.
