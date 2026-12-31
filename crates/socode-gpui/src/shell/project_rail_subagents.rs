@@ -34,25 +34,25 @@ impl Shell {
                 ProjectRailRow::Session {
                     project,
                     id,
-                    child,
+                    depth,
                     children,
                     ..
                 } if self.subagents_listed(*id, !children.is_empty()) => {
-                    Some((project.clone(), *id, false, *child))
+                    Some((project.clone(), *id, false, *depth))
                 }
                 ProjectRailRow::WorktreeSession {
                     project,
                     id,
-                    child,
+                    depth,
                     children,
                     ..
                 } if self.subagents_listed(*id, !children.is_empty()) => {
-                    Some((project.clone(), *id, true, *child))
+                    Some((project.clone(), *id, true, *depth))
                 }
                 _ => None,
             };
             out.push(row);
-            let Some((project, session, nested, child)) = parent else {
+            let Some((project, session, nested, depth)) = parent else {
                 continue;
             };
             for subagent in self.running_subagents(session, cx) {
@@ -62,7 +62,7 @@ impl Shell {
                     session,
                     id: subagent.row.id,
                     nested,
-                    child,
+                    depth,
                     last: false,
                 });
             }

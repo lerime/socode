@@ -84,7 +84,7 @@ impl Shell {
                             project: project.to_owned(),
                             id,
                             // Flat: a drop saves the order shown here.
-                            child: false,
+                            depth: 0,
                             children: Vec::new(),
                             last: false,
                         }),

@@ -338,7 +338,7 @@ impl Shell {
                         .map(|s| ProjectRailRow::WorktreeSession {
                             project: project.to_owned(),
                             id: s.id,
-                            child: s.child,
+                            depth: s.depth,
                             children: s.children,
                             last: false,
                         }),
@@ -1011,11 +1011,11 @@ mod tests {
                 shell.started_by.insert(f.direct, f.in_worktree);
                 let rows: Vec<_> = (shell.project_rail_tree_children(&f.main, cx).into_iter())
                     .filter_map(|row| match row {
-                        ProjectRailRow::WorktreeSession { id, child, .. } => Some((id, child)),
+                        ProjectRailRow::WorktreeSession { id, depth, .. } => Some((id, depth)),
                         _ => None,
                     })
                     .collect();
-                assert_eq!(rows, [(f.in_worktree, false), (f.direct, true)]);
+                assert_eq!(rows, [(f.in_worktree, 0), (f.direct, 1)]);
             })
             .unwrap();
     }

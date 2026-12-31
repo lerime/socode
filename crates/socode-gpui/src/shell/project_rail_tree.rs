@@ -17,7 +17,9 @@ const CHILD_HEIGHT: f32 = 30.;
 /// How far in a worktree's own sessions sit, against the project's 22px.
 pub(super) const NESTED_INDENT: f32 = 38.;
 /// How far in a session sits from the one that started it.
-pub(super) const CHILD_INDENT: f32 = 16.;
+const CHILD_INDENT: f32 = 16.;
+/// Deeper sessions sit no further in, so a narrow rail keeps their titles.
+const MAX_CHILD_STEPS: usize = 4;
 /// The space between two projects' cards.
 pub(super) const CARD_GAP: f32 = 6.;
 /// How far a project's card sits in from the rail's edges, on both sides.
@@ -37,12 +39,17 @@ pub(super) struct WorktreePlate {
     pub bottom: bool,
 }
 
-/// A session the tree lists: `child` under the one that started it, with the
-/// `children` started from it, whether they are listed or folded away.
+/// A session the tree lists, `depth` sessions down from one nobody listed
+/// started, with all the `children` below it, whether listed or folded away.
 pub(super) struct RailSession {
     pub id: i64,
-    pub child: bool,
+    pub depth: usize,
     pub children: Vec<i64>,
+}
+
+/// How far in a session `depth` sessions down sits.
+pub(super) fn child_indent(depth: usize) -> f32 {
+    CHILD_INDENT * depth.min(MAX_CHILD_STEPS) as f32
 }
 
 fn is_worktree_child(row: &ProjectRailRow) -> bool {
@@ -208,7 +215,7 @@ impl Shell {
             rows.push(ProjectRailRow::Session {
                 project: project.clone(),
                 id: session.id,
-                child: session.child,
+                depth: session.depth,
                 children: session.children,
                 last: last(rows.len()),
             });
@@ -649,13 +656,13 @@ impl Shell {
             ProjectRailRow::Session {
                 project,
                 id,
-                child,
+                depth,
                 children,
                 last,
             } => {
                 let session = RailSession {
                     id,
-                    child,
+                    depth,
                     children,
                 };
                 self.project_rail_session_row(project, session, last, false, None, cx)
@@ -663,13 +670,13 @@ impl Shell {
             ProjectRailRow::WorktreeSession {
                 project,
                 id,
-                child,
+                depth,
                 children,
                 last,
             } => {
                 let session = RailSession {
                     id,
-                    child,
+                    depth,
                     children,
                 };
                 self.project_rail_session_row(project, session, last, true, plate, cx)
@@ -691,11 +698,10 @@ impl Shell {
                 session,
                 id,
                 nested,
-                child,
+                depth,
                 last,
             } => {
-                let indent =
-                    if nested { NESTED_INDENT } else { 0. } + if child { CHILD_INDENT } else { 0. };
+                let indent = if nested { NESTED_INDENT } else { 0. } + child_indent(depth);
                 self.project_rail_subagent_row(project, session, id, indent, last, plate, cx)
             }
             ProjectRailRow::PendingWorktree { project, id, last } => {
@@ -730,7 +736,7 @@ impl Shell {
     /// The sessions of `ids` (newest first) the tree lists under `key`, each
     /// followed by those started from it. A pinned session is listed on its
     /// own, so its pin still brings it to the top. With `folds`, a folded
-    /// session's children are left out but for the one in front of the user.
+    /// session's children are left out, the one in front of the user too.
     /// Returns what `rail_listed` does besides, which counts no child.
     pub(super) fn rail_nested(
         &self,
@@ -743,29 +749,49 @@ impl Shell {
         let pinned = (ids.iter().copied())
             .filter(|id| self.session_metadata(*id, cx).summary.pinned)
             .collect();
-        let (mut started, children) = self.started_groups(&ids, &pinned);
+        let (started, children) = self.started_groups(&ids, &pinned);
+        let mut direct: HashMap<i64, Vec<i64>> = HashMap::new();
+        for id in ids.iter().filter(|id| children.contains(id)) {
+            direct.entry(self.started_by[id]).or_default().push(*id);
+        }
         ids.retain(|id| !children.contains(id));
         let (hidden, extra) = self.rail_listed(&mut ids, &started, key, base, cx);
-        let mut listed = Vec::with_capacity(ids.len());
+        let mut listed = Vec::with_capacity(ids.len() + children.len());
         for id in ids {
-            let children = started.remove(&id).unwrap_or_default();
-            let folded = folds && self.folded_started.contains(&id);
-            let shown: Vec<_> = (children.iter().copied())
-                .filter(|child| !folded || self.rail_session_active(*child))
-                .map(|id| RailSession {
-                    id,
-                    child: true,
-                    children: Vec::new(),
-                })
-                .collect();
-            listed.push(RailSession {
-                id,
-                child: false,
-                children,
-            });
-            listed.extend(shown);
+            self.nest_started(id, 0, true, folds, &direct, &mut listed);
         }
         (listed, hidden, extra)
+    }
+
+    /// Lists `id`, if `shown`, and what it started below it, one step further
+    /// in each time. Returns every session below it, listed or not.
+    fn nest_started(
+        &self,
+        id: i64,
+        depth: usize,
+        shown: bool,
+        folds: bool,
+        direct: &HashMap<i64, Vec<i64>>,
+        listed: &mut Vec<RailSession>,
+    ) -> Vec<i64> {
+        let row = listed.len();
+        if shown {
+            listed.push(RailSession {
+                id,
+                depth,
+                children: Vec::new(),
+            });
+        }
+        let open = shown && !(folds && self.folded_started.contains(&id));
+        let mut below = Vec::new();
+        for &child in direct.get(&id).into_iter().flatten() {
+            below.push(child);
+            below.extend(self.nest_started(child, depth + 1, open, folds, direct, listed));
+        }
+        if shown {
+            listed[row].children = below.clone();
+        }
+        below
     }
 
     /// Whether the session is the one in front of the user.
@@ -940,10 +966,10 @@ impl Shell {
     ) -> AnyElement {
         let RailSession {
             id,
-            child,
+            depth,
             children,
         } = session;
-        let step = if child { CHILD_INDENT } else { 0. };
+        let step = child_indent(depth);
         let (title, updated, provider, approval, working, archived, pinned) = {
             let meta = self.session_metadata(id, cx);
             (
@@ -1596,13 +1622,13 @@ mod tests {
             .unwrap()
     }
 
-    /// The sessions listed under `OTHER`, each with whether it is a child.
-    fn listed(window: WindowHandle<Shell>, visual: &mut VisualTestContext) -> Vec<(i64, bool)> {
+    /// The sessions listed under `OTHER`, each with its depth.
+    fn listed(window: WindowHandle<Shell>, visual: &mut VisualTestContext) -> Vec<(i64, usize)> {
         window
             .update(visual, |shell, _, cx| {
                 (shell.project_rail_tree_children(OTHER, cx).into_iter())
                     .filter_map(|row| match row {
-                        ProjectRailRow::Session { id, child, .. } => Some((id, child)),
+                        ProjectRailRow::Session { id, depth, .. } => Some((id, depth)),
                         _ => None,
                     })
                     .collect()
@@ -1624,36 +1650,34 @@ mod tests {
             })
             .unwrap();
         tree(window, visual, &[OTHER]);
-        let nested = [
-            (own, false),
-            (parent, false),
-            (grandchild, true),
-            (child, true),
-        ];
+        let nested = [(own, 0), (parent, 0), (child, 1), (grandchild, 2)];
         assert_eq!(listed(window, visual), nested);
         let row = |visual: &mut VisualTestContext, id| at(visual, format!("rail-session-{id}"));
         let (top, under) = (row(visual, parent).unwrap(), row(visual, child).unwrap());
         assert!(under.left() > top.left() && under.top() >= top.bottom());
+        let deepest = row(visual, grandchild).unwrap();
+        assert!(deepest.left() > under.left() && deepest.top() >= under.bottom());
         assert!(at(visual, format!("rail-subagent-toggle-{own}")).is_none());
 
-        // Folded, only the row in front of the user stays.
-        let toggle = |visual: &mut VisualTestContext| {
-            let at = at(visual, format!("rail-subagent-toggle-{parent}")).unwrap();
+        let toggle = |visual: &mut VisualTestContext, id: i64| {
+            let at = at(visual, format!("rail-subagent-toggle-{id}")).unwrap();
             visual.simulate_mouse_move(at.center(), None, Default::default());
             visual.simulate_click(at.center(), Default::default());
             visual.run_until_parked();
         };
-        toggle(visual);
-        assert_eq!(listed(window, visual), [(own, false), (parent, false)]);
+        // A session in the middle folds what it started itself.
+        toggle(visual, child);
+        assert_eq!(listed(window, visual), nested[..3]);
+        toggle(visual, child);
+        // Folded, no row stays, not even the one in front of the user.
+        toggle(visual, parent);
+        assert_eq!(listed(window, visual), [(own, 0), (parent, 0)]);
         assert!(at(visual, format!("rail-subagent-count-{parent}")).is_some());
         window
             .update(visual, |shell, w, cx| shell.open(child, w, cx))
             .unwrap();
         visual.run_until_parked();
-        assert_eq!(
-            listed(window, visual),
-            [(own, false), (parent, false), (child, true)]
-        );
+        assert_eq!(listed(window, visual), [(own, 0), (parent, 0)]);
         // The compact rail's menu cannot unfold, so it lists every one.
         window
             .update(visual, |shell, _, cx| {
@@ -1661,7 +1685,7 @@ mod tests {
                 assert_eq!(rows.len(), nested.len());
             })
             .unwrap();
-        toggle(visual);
+        toggle(visual, parent);
         assert_eq!(listed(window, visual), nested);
     }
 
@@ -1688,6 +1712,7 @@ mod tests {
         window
             .update(visual, |shell, window, cx| {
                 assert_ne!(shell.workspace.project, OTHER);
+                shell.folded_started.insert(parent);
                 shell.run_menu(
                     MenuTarget::Session(parent),
                     "new-sub-session",
@@ -1709,7 +1734,7 @@ mod tests {
                 child
             })
             .unwrap();
-        assert_eq!(listed(window, visual), [(parent, false)]);
+        assert_eq!(listed(window, visual), [(parent, 0)]);
         window
             .update(visual, |shell, _, cx| {
                 let view = shell.sessions[&child].clone();
@@ -1723,7 +1748,7 @@ mod tests {
             })
             .unwrap();
         visual.run_until_parked();
-        assert_eq!(listed(window, visual), [(parent, false), (child, true)]);
+        assert_eq!(listed(window, visual), [(parent, 0), (child, 1)]);
     }
 
     #[gpui::test]
@@ -1752,11 +1777,11 @@ mod tests {
         run(visual, child, "pin");
         assert_eq!(
             listed(window, visual),
-            [(child, false), (grandchild, true), (parent, false)]
+            [(child, 0), (grandchild, 1), (parent, 0)]
         );
         run(visual, child, "pin");
         run(visual, parent, "archive");
-        assert_eq!(listed(window, visual), [(child, false), (grandchild, true)]);
+        assert_eq!(listed(window, visual), [(child, 0), (grandchild, 1)]);
     }
 
     #[gpui::test]
@@ -1776,10 +1801,10 @@ mod tests {
         tree(window, visual, &[OTHER]);
         let rows = listed(window, visual);
         // As many parents as fit, and past them the one whose child works.
-        let parents = rows.iter().filter(|(_, child)| !child).count();
+        let parents = rows.iter().filter(|(_, depth)| *depth == 0).count();
         assert_eq!(parents, MAX_SESSIONS + 1);
-        assert_eq!(rows[rows.len() - 2..], [(oldest, false), (busy, true)]);
-        assert!(rows.contains(&(quiet, true)));
+        assert_eq!(rows[rows.len() - 2..], [(oldest, 0), (busy, 1)]);
+        assert!(rows.contains(&(quiet, 1)));
         window
             .update(visual, |shell, _, cx| {
                 shell.sessions[&busy].update(cx, |chat, _| chat.busy = false);

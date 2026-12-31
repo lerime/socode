@@ -5687,6 +5687,8 @@ impl Shell {
             return;
         }
         self.select_rail_session_worktree(parent, cx);
+        // A folded list would hide the new session.
+        self.folded_started.remove(&parent);
         // A folder lists its sessions flat, so there the two are neighbors.
         let folder = (self.groups.get(&project))
             .and_then(|groups| groups.folder_of(parent))
