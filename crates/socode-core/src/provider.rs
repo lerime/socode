@@ -2227,7 +2227,11 @@ fn run_operation(
             )?;
         } else {
             protocol.claude_servers_pending = servers.is_some();
-            claude_servers::initialize(&mut stdin, servers.as_ref())?;
+            claude_servers::initialize(
+                &mut stdin,
+                servers.as_ref(),
+                protocol.request.settings.prompt_suggestions,
+            )?;
         }
         let mut pending_bytes = 0;
         let mut last_emit = Instant::now();

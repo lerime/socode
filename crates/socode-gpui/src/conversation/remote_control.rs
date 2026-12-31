@@ -269,6 +269,12 @@ impl Conversation {
     /// What the provider tells of this conversation's Remote Control.
     pub(crate) fn remote_control_event(&mut self, event: RemoteEvent, cx: &mut Context<Self>) {
         match event {
+            RemoteEvent::Suggestion { text, .. } => {
+                if !self.busy {
+                    self.suggest_prompt(Some(text), cx);
+                }
+                return;
+            }
             RemoteEvent::Opened { session, .. } => {
                 if let Some(wish) = &mut self.settings.remote_control {
                     wish.reattach = Some(session.id.clone());
@@ -593,6 +599,39 @@ mod tests {
             "the reason stays until dismissed"
         );
         assert!(visual.debug_bounds("remote-control-code").is_none());
+    }
+
+    #[gpui::test]
+    fn a_suggestion_shows_between_turns_and_goes_with_the_next(cx: &mut TestAppContext) {
+        let store = Arc::new(std::sync::Mutex::new(
+            socode_core::store::Store::open(Path::new(":memory:")).unwrap(),
+        ));
+        let summary = locked(&store)
+            .unwrap()
+            .create("claude", "/fixture")
+            .unwrap();
+        let owner = summary.id;
+        let window = cx.update(|cx| {
+            crate::accounts::install(store.clone(), cx);
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| Conversation::new(summary, store, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |view, _, cx| {
+                let suggest = |view: &mut Conversation, cx: &mut Context<Conversation>| {
+                    let text = "run the tests".into();
+                    view.remote_control_event(RemoteEvent::Suggestion { owner, text }, cx);
+                    view.input.read(cx).suggestion().map(str::to_owned)
+                };
+                assert_eq!(suggest(view, cx).as_deref(), Some("run the tests"));
+                assert!(view.input.read(cx).content.is_empty());
+                view.begin_turn(cx);
+                assert_eq!(view.input.read(cx).suggestion(), None);
+                assert_eq!(suggest(view, cx), None, "too late: a turn runs");
+            })
+            .unwrap();
     }
 
     #[gpui::test]

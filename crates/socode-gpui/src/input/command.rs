@@ -106,6 +106,16 @@ impl CommandLayout {
     }
 }
 
+/// A suggestion as the placeholder shows it: one line, and not so long that it
+/// grows the field.
+fn suggestion_line(text: &str) -> SharedString {
+    const SHOWN: usize = 120;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{}…", line[..end].trim_end()).into(),
+        None => line.into(),
+    }
+}
 impl Input {
     /// The compact composer in BtwSheet; Enter sends and Shift+Enter adds a line.
     pub(crate) fn side_question(cx: &mut Context<Self>) -> Self {
@@ -160,10 +170,11 @@ impl Input {
                 DisplayLayout::default(),
             );
         }
-        let text = if self.content.is_empty() {
-            &self.placeholder
-        } else {
-            &self.content
+        let suggestion = self.suggestion().map(suggestion_line);
+        let text = match &suggestion {
+            Some(line) => line,
+            None if self.content.is_empty() => &self.placeholder,
+            None => &self.content,
         };
         let layout = self.display_layout();
         let display = match layout.command {

@@ -1140,6 +1140,7 @@ impl Conversation {
         let preferences = cx.try_global::<crate::settings::Preferences>();
         settings.disable_claude_hooks = preferences.is_some_and(|p| !p.claude_hooks);
         settings.claude_chrome = preferences.is_some_and(|p| p.claude_chrome);
+        settings.prompt_suggestions = preferences.is_some_and(|p| p.asks_for_suggestions());
         settings.extra_instructions = self.extra_instructions(settings.access, cx);
         settings.model = self.model.clone();
         settings.environment.extend(self.transport_environment(cx));
@@ -1752,12 +1753,18 @@ impl Conversation {
         cx.emit(SessionChanged);
         cx.notify();
     }
+    /// What Claude Code suggests to write next; a turn's start takes it back.
+    fn suggest_prompt(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.set_suggestion(text, cx));
+    }
     fn begin_turn(&mut self, cx: &mut Context<Self>) {
         self.submission_generation = self.submission_generation.wrapping_add(1);
         if !self.summary.has_messages {
             self.composer_motion.capture(self.composer_anchor.get());
         }
         self.busy = true;
+        self.suggest_prompt(None, cx);
         self.stopping = false;
         self.notification_cancelled = false;
         self.review

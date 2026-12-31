@@ -463,6 +463,7 @@ pub(super) fn key(request: &Request) -> String {
         // Its skills and MCP servers were chosen when it started.
         crate::plugin_scope::off_at(&request.cwd.to_string_lossy()).as_ref(),
         request.settings.claude_chrome,
+        request.settings.prompt_suggestions,
         crate::accounts::claude_entrypoint()
     ]);
     // Equal maps can list their entries in different orders.
@@ -769,7 +770,8 @@ pub(super) fn prewarm(
     let Ok(mut wire) = Wire::spawn(&mut command, &request) else {
         return;
     };
-    if claude_servers::initialize(&mut wire.stdin, servers.as_ref()).is_err() {
+    let suggestions = request.settings.prompt_suggestions;
+    if claude_servers::initialize(&mut wire.stdin, servers.as_ref(), suggestions).is_err() {
         return;
     }
     if session.is_some() {
@@ -797,7 +799,8 @@ pub(super) fn prewarm(
     enforce_idle_limit();
     watch();
 }
-/// Expire idle processes and announce Remote Control turns, once a second.
+/// Expire idle processes and announce Remote Control turns and suggested
+/// prompts, once a second.
 pub(super) fn watch() {
     static WATCH: OnceLock<()> = OnceLock::new();
     WATCH.get_or_init(|| {
@@ -805,7 +808,7 @@ pub(super) fn watch() {
             thread::sleep(Duration::from_secs(1));
             let mut pool = idle_pool().lock().unwrap();
             let limit = LIMIT.load(Ordering::Relaxed);
-            let mut turns = Vec::new();
+            let mut heard = Vec::new();
             let mut gone = Vec::new();
             let mut ix = 0;
             while ix < pool.len() {
@@ -816,10 +819,18 @@ pub(super) fn watch() {
                     gone.push(pool.remove(ix));
                     continue;
                 }
-                if remote {
+                if remote || pool[ix].protocol.request.settings.prompt_suggestions {
                     drain(&mut pool[ix]);
+                    // Claude Code suggests once the turn is over.
+                    if let (Some(owner), Some(text)) =
+                        (pool[ix].owner, pool[ix].backlog.suggestion.take())
+                    {
+                        heard.push(remote_control::RemoteEvent::Suggestion { owner, text });
+                    }
+                }
+                if remote {
                     if let (Some(owner), Some(prompt)) = (pool[ix].owner, pool[ix].backlog.due()) {
-                        turns.push(remote_control::RemoteEvent::Turn { owner, prompt });
+                        heard.push(remote_control::RemoteEvent::Turn { owner, prompt });
                     }
                 }
                 ix += 1;
@@ -827,8 +838,8 @@ pub(super) fn watch() {
             drop(pool);
             // Neither a listener nor a process's end runs under the pool's lock.
             drop(gone);
-            for turn in turns {
-                remote_control::announce(turn);
+            for event in heard {
+                remote_control::announce(event);
             }
             opencode::retire_expired();
             enforce_idle_limit();
@@ -1579,6 +1590,71 @@ for line in sys.stdin:
         assert!(!sessions.is_empty());
         assert!(sessions.iter().all(|id| id == &sessions[0]));
         assert!(starts.contains(&format!("--session-id {}", sessions[0])));
+        configure(0);
+        idle_pool().lock().unwrap().clear();
+    }
+
+    /// Claude Code sends the suggestion about two seconds after the turn's
+    /// result, when only the pool still reads the process.
+    #[test]
+    fn a_waiting_processs_suggestion_reaches_the_app() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        std::fs::write(
+            &binary,
+            r#"#!/usr/bin/env python3
+import json,sys,time
+wanted=False
+def send(v): print(json.dumps(v),flush=True)
+for line in sys.stdin:
+ v=json.loads(line)
+ if v.get('type')=='control_request':
+  wanted=wanted or v['request'].get('promptSuggestions',False)
+  send({'type':'control_response','response':{'subtype':'success','request_id':v['request_id']}})
+ elif v.get('type')=='user':
+  send({'type':'result','subtype':'success','session_id':'s','result':'ok'})
+  time.sleep(.3)
+  if wanted: send({'type':'prompt_suggestion','suggestion':'run the tests','session_id':'s'})
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        configure(1);
+        let (tx, rx) = mpsc::channel();
+        remote_control::listen(move |event| {
+            let _ = tx.send(event);
+        });
+        let request = Request {
+            kind: Kind::Claude,
+            binary,
+            cwd: dir.path().into(),
+            prompt: "hello".into(),
+            provider_id: None,
+            model: None,
+            settings: Settings {
+                prompt_suggestions: true,
+                ..Settings::default()
+            },
+        };
+        crate::process::owned_by(42, || {
+            run(request, Arc::new(AtomicBool::new(false)), |_| Ok(()))
+        })
+        .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            remote_control::RemoteEvent::Suggestion {
+                owner: 42,
+                text: "run the tests".into()
+            }
+        );
         configure(0);
         idle_pool().lock().unwrap().clear();
     }
