@@ -73,8 +73,8 @@ and untracked files are read.
 ## Suggested prompts
 
 Claude Code is asked, in its `initialize` request, to suggest what the person
-might write next (Settings → Providers → **Suggest the next prompt**, on by
-default). It sends the suggestion about two seconds after the turn, so only a
+might write next (Settings → Providers → **Suggest the next prompt**, off by
+default to save tokens). It sends the suggestion about two seconds after the turn, so only a
 process that stays warm can: nothing is asked for when no idle agents are
 kept. The idle pool reads it within a second and the conversation shows it
 where the message field's placeholder is. Tab writes it into the field

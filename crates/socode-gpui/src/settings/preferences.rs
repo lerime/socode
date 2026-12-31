@@ -143,6 +143,7 @@ pub(crate) struct Preferences {
     /// Start Claude Code with its Chrome integration.
     pub claude_chrome: bool,
     /// The composer shows the next prompt Claude Code suggests.
+    /// Off by default: each suggestion is a request that uses tokens.
     pub prompt_suggestions: bool,
     /// Agents get the code tools: language servers, runs and the debugger.
     pub code_agents: bool,
@@ -331,7 +332,7 @@ impl Default for Preferences {
             idle_agent_minutes: socode_core::provider::DEFAULT_IDLE_MINUTES as u32,
             claude_hooks: true,
             claude_chrome: false,
-            prompt_suggestions: true,
+            prompt_suggestions: false,
             code_agents: true,
             browser_all_links: false,
             browser_link_routes: Vec::new(),
@@ -786,6 +787,13 @@ impl Preferences {
 mod decoration_tests {
     use super::{LegacySidebar, Preferences, SidebarPlace};
 
+    #[test]
+    fn prompts_are_suggested_only_once_turned_on() {
+        let saved: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!saved.asks_for_suggestions());
+        let on: Preferences = serde_json::from_str(r#"{"prompt_suggestions":true}"#).unwrap();
+        assert!(on.asks_for_suggestions());
+    }
     #[test]
     fn decoration_requests_are_scoped_to_the_wayland_backend() {
         for enabled in [true, false] {
