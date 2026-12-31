@@ -604,6 +604,9 @@ pub(crate) enum PageRequest {
     /// A click to another site in a page that peeks (Browser mode's pinned
     /// tabs and favourites): the shell shows it in Peek.
     Peek(String),
+    /// A locked page ([`BrowserPage::lock`]) stayed where it is instead of
+    /// going to `url`.
+    Leave { url: String, user_gesture: bool },
     /// The Site Control Center or Capture asks for the shell's part: a
     /// capture to save or send, Settings.
     SiteControls(SiteAsk),
@@ -896,6 +899,20 @@ impl BrowserPage {
         }
     }
 
+    /// Runs `source` in each of the page's documents from their start, in
+    /// the Layers' world. For a page without a view yet.
+    pub(crate) fn set_script(&mut self, source: String) {
+        *self.host.shared.script.borrow_mut() = Some(source);
+    }
+
+    /// Keeps the page at its address from now on, with no way back.
+    pub(crate) fn lock(&self) {
+        self.host.with_view(|view| view.lock());
+        if let Some(cdp) = self.cdp() {
+            drop(cdp.call("Page.resetNavigationHistory", serde_json::json!({}), None));
+        }
+    }
+
     pub(crate) fn can_go_back(&self) -> bool {
         self.can_go_back
     }
@@ -1000,7 +1017,7 @@ impl BrowserPage {
         cx.emit(PageChanged);
     }
 
-    fn on_event(&mut self, event: socode_cef::BrowserEvent, cx: &mut Context<Self>) {
+    pub(crate) fn on_event(&mut self, event: socode_cef::BrowserEvent, cx: &mut Context<Self>) {
         use socode_cef::BrowserEvent;
         if let BrowserEvent::Address(url) = &event
             && self.follow_webkit_sites(url, cx)
@@ -3027,6 +3044,9 @@ impl BrowserPage {
             }),
             BrowserEvent::CloseRequested => cx.emit(PageRequest::Close),
             BrowserEvent::PeekRequested(url) => cx.emit(PageRequest::Peek(url)),
+            BrowserEvent::LeaveRequested { url, user_gesture } => {
+                cx.emit(PageRequest::Leave { url, user_gesture })
+            }
             BrowserEvent::AppLink(url) => crate::shell::browser_links::open_external(vec![url], cx),
             BrowserEvent::Download(download) => {
                 // The toolbar's indicator shows it; opening the list on its
@@ -3686,6 +3706,8 @@ struct Shared {
     /// The page's id as extensions' tab: stays with the page across
     /// its views and discards, never reused in the run.
     tab_id: TabId,
+    /// [`BrowserPage::set_script`]'s.
+    script: RefCell<Option<String>>,
 }
 
 /// A page's tab id for extensions.
@@ -3788,6 +3810,9 @@ impl Host<socode_cef::BrowserView> {
         let log = PageLog::start(&cdp);
         discard::watch_edits(&cdp);
         layers::attach(&cdp);
+        if let Some(script) = self.shared.script.borrow().clone() {
+            layers::add(&cdp, script, true);
+        }
         let audio = (self.watch_audio(&cdp), self.watch_playback(&cdp));
         let passwords = self.watch_passwords(&cdp);
         let passkeys = self.watch_passkeys(&cdp);
@@ -4648,6 +4673,36 @@ fn note_input(event: &objc2_app_kit::NSEvent) {
     }
 }
 
+/// The system's share menu for `file`, under `at` in `window`.
+#[cfg(target_os = "macos")]
+pub(crate) fn show_share_menu(file: &std::path::Path, at: Bounds<Pixels>, window: &Window) {
+    use objc2::AnyThread;
+    use objc2_app_kit::NSSharingServicePicker;
+    use objc2_foundation::{NSArray, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURL};
+    let Some(view) = mac::content_view(window) else {
+        return;
+    };
+    let at = at.map(|side| f64::from(side) * f64::from(window.content_zoom()));
+    let (y, below) = if view.isFlipped() {
+        (at.origin.y, NSRectEdge::MaxY)
+    } else {
+        let height = view.bounds().size.height;
+        (height - at.origin.y - at.size.height, NSRectEdge::MinY)
+    };
+    let rect = NSRect::new(
+        NSPoint::new(at.origin.x, y),
+        NSSize::new(at.size.width, at.size.height),
+    );
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
+    let items = NSArray::from_retained_slice(&[url.into()]);
+    // SAFETY: a file's NSURL is an item the picker takes.
+    let picker =
+        unsafe { NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items) };
+    picker.showRelativeToRect_ofView_preferredEdge(rect, view, below);
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn show_share_menu(_: &std::path::Path, _: Bounds<Pixels>, _: &Window) {}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use objc2::{MainThreadOnly, define_class, runtime::NSObjectProtocol};
@@ -4752,6 +4807,10 @@ mod socode_cef {
     pub enum BrowserEvent {
         Address(String),
         PeekRequested(String),
+        LeaveRequested {
+            url: String,
+            user_gesture: bool,
+        },
         AppLink(String),
         Title(String),
         Favicon(Vec<String>),
@@ -4986,6 +5045,7 @@ mod socode_cef {
         }
         pub fn set_audio_muted(&self, _: bool) {}
         pub fn set_peek_host(&self, _: Option<String>) {}
+        pub fn lock(&self) {}
         pub fn is_audio_muted(&self) -> bool {
             false
         }

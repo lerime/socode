@@ -15,6 +15,7 @@ use super::Shell;
 use gpui::{AnyWindowHandle, App, Context, Global, Window};
 use serde::{Deserialize, Serialize};
 use socode_browser::routing::LinkMatch;
+use socode_core::artifacts::is_address;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Whether `url` opens in SOCode's browser. `machine` holds this
@@ -138,9 +139,11 @@ pub(crate) enum Opens {
     Project(String),
     Little,
     System,
-    /// An artifact's address clicked in a chat: the chat's tab of it if the
-    /// chat published it, else any other link.
+    /// An artifact's own tab.
     Artifact,
+    /// A window an artifact's page opened, which keeps its opener
+    /// ([`crate::browser::BrowserPage::adopt_popup`]).
+    Popup(u64),
     /// A local file's page (a file's "Open in Browser"): the project's tab
     /// already at it shows and reloads, else a new one opens.
     File,
@@ -236,6 +239,9 @@ impl Global for LinkQueue {}
 /// SOCode's browser waits in `LinkQueue` for the shell of the window it
 /// was clicked in.
 pub(crate) fn open_link(url: &str, invert: bool, window: &Window, cx: &mut App) {
+    if !invert && is_address(url) {
+        return queue(url, Opens::Artifact, window, cx);
+    }
     match route_now(url, invert, false, cx) {
         Opens::System => cx.open_url(url),
         opens => {
@@ -246,7 +252,7 @@ pub(crate) fn open_link(url: &str, invert: bool, window: &Window, cx: &mut App) 
 
 /// Hands `url` to the shell of the window it was clicked in. A detached
 /// window's goes to the main window at once, which may not be drawing.
-fn queue(url: &str, opens: Opens, window: &Window, cx: &mut App) {
+pub(crate) fn queue(url: &str, opens: Opens, window: &Window, cx: &mut App) {
     if window.root::<super::DetachedRoot>().flatten().is_some() {
         let (from, url) = (window.window_handle(), url.to_owned());
         cx.defer(move |cx| {
@@ -270,11 +276,24 @@ fn queue(url: &str, opens: Opens, window: &Window, cx: &mut App) {
 /// was asked in, whatever the link rules say. Only macOS has the browser
 /// pane: elsewhere the system opens it.
 pub(crate) fn open_in_app(url: &str, window: &Window, cx: &mut App) {
+    if is_address(url) {
+        return queue(url, Opens::Artifact, window, cx);
+    }
     if !cfg!(target_os = "macos") {
         cx.open_url(url);
         return;
     }
     queue(url, Opens::Here, window, cx);
+}
+
+/// Opens a link that is meant for the user's own browser, unless it is an
+/// artifact's: that has a tab.
+pub(crate) fn open_outside(url: &str, cx: &mut App) {
+    if !is_address(url) {
+        return cx.open_url(url);
+    }
+    (cx.default_global::<LinkQueue>().0).push((None, url.to_owned(), Opens::Artifact));
+    cx.refresh_windows();
 }
 
 /// Whether a click on `url` in a reply first asks where web links open: it
@@ -287,6 +306,7 @@ pub(crate) fn asks_where(url: &str, invert: bool, cx: &App) -> bool {
     };
     cfg!(target_os = "macos")
         && !invert
+        && !is_address(url)
         && !preferences.browser_all_links
         && !preferences.browser_links_asked
         && web_host(url).is_some()
@@ -294,29 +314,11 @@ pub(crate) fn asks_where(url: &str, invert: bool, cx: &App) -> bool {
         && route_now(url, false, false, cx) == Opens::System
 }
 
-/// Whether `url` may be an artifact that opens in the side panel of the chat
-/// it was clicked in.
-fn may_be_artifact(url: &str, window: &Window, cx: &App) -> bool {
-    crate::artifact::is_address(url)
-        && (cx.try_global::<crate::settings::Preferences>()).is_some_and(|p| p.session_side_panel)
-        && window.root::<Shell>().flatten().is_some()
-}
-
-/// Opens a link clicked in a reply: an artifact the chat published in its side
-/// panel, any other as [`open_web_link`] does.
-pub(crate) fn open_reply_link(url: &str, invert: bool, window: &mut Window, cx: &mut App) {
-    if !invert && may_be_artifact(url, window, cx) {
-        queue(url, Opens::Artifact, window, cx);
-    } else {
-        open_web_link(url, invert, window, cx);
-    }
-}
-
 /// Opens a web link as `open_link` does. The first web link
 /// that would leave SOCode only because "Open all links in SOCode" is off
 /// asks where web links open; the answer becomes that setting, and Cancel
 /// leaves it to be asked again.
-fn open_web_link(url: &str, invert: bool, window: &mut Window, cx: &mut App) {
+pub(crate) fn open_reply_link(url: &str, invert: bool, window: &mut Window, cx: &mut App) {
     if !asks_where(url, invert, cx) {
         open_link(url, invert, window, cx);
         return;
@@ -525,13 +527,16 @@ impl Shell {
                 self.new_browser_pane(Some(url), window, cx);
             }
             Opens::Project(_) | Opens::Here => self.new_browser_pane(Some(url), window, cx),
-            Opens::File => self.open_file_page(url, window, cx),
-            Opens::Artifact => {
-                let chat = self.workspace.active;
-                if !chat.is_some_and(|chat| self.open_artifact(chat, &url, window, cx)) {
-                    open_web_link(&url, false, window, cx);
+            Opens::Popup(id) => {
+                self.new_browser_pane(Some(url), window, cx);
+                if let Some(page) =
+                    (self.focused_browser_pane()).and_then(|pane| self.browser_page(pane, cx))
+                {
+                    page.update(cx, |page, cx| page.adopt_popup(id, cx));
                 }
             }
+            Opens::File => self.open_file_page(url, window, cx),
+            Opens::Artifact => self.open_artifact(&url, window, cx),
         }
     }
 
