@@ -110,6 +110,18 @@ pub fn idle_agents() -> Vec<IdleAgent> {
         })
         .collect()
 }
+/// What the idle Claude Code process of this conversation says its context
+/// holds, without a turn. `full` counts each category (free token-counting
+/// requests); otherwise only the totals are kept. `None` when no process with
+/// the model and auto-compact size of `settings` is idle, or it does not
+/// answer. Blocks: call it off the UI thread.
+pub fn context_report(
+    owner: i64,
+    settings: &Settings,
+    full: bool,
+) -> Option<crate::context::Report> {
+    parked::context_report(owner, settings, full)
+}
 /// MCP credentials changed (a sign-in): warm `kind` processes still hold the
 /// old connections, so the next turn starts a fresh one that resumes the
 /// session. A turn in progress finishes with what it has.
@@ -433,9 +445,11 @@ fn claude_effort(settings: &Settings, model: Option<&str>) -> (Option<String>, b
 /// The model Claude Code runs (`--model`, `set_model`), with the 1M
 /// context suffix when the conversation asks for it.
 fn claude_model(request: &Request) -> Option<String> {
-    let model = request.model.as_ref()?;
-    let long = request
-        .settings
+    long_model(request.model.as_ref(), &request.settings)
+}
+fn long_model(model: Option<&String>, settings: &Settings) -> Option<String> {
+    let model = model?;
+    let long = settings
         .model_settings
         .get("context")
         .is_some_and(|value| value == "1m");
@@ -1989,6 +2003,12 @@ fn launch_command(
             if settings.claude_chrome && !settings.text_only {
                 command.arg("--chrome");
             }
+            if let Some(size) = settings
+                .auto_compact
+                .filter(|_| !settings.text_only && crate::auto_compact::supported(&request.binary))
+            {
+                command.args(["--autocompact", &size.argument()]);
+            }
             let mut config = json!({});
             if settings.disable_claude_hooks || settings.text_only {
                 config["disableAllHooks"] = true.into();
@@ -2662,6 +2682,50 @@ mod tests {
         let fresh = args(None);
         assert!(fresh.windows(2).any(|w| w == ["--session-id", "new"]));
         assert!(!fresh.iter().any(|arg| arg == "--resume"));
+    }
+    #[test]
+    fn claude_gets_an_auto_compact_size_only_when_the_chat_chose_one() {
+        use crate::auto_compact::AutoCompact;
+        let args = |binary: &str, auto_compact, text_only| {
+            let request = Request {
+                kind: Kind::Claude,
+                binary: binary.into(),
+                cwd: "/tmp".into(),
+                prompt: "Hello".into(),
+                provider_id: None,
+                model: None,
+                settings: Settings {
+                    auto_compact,
+                    text_only,
+                    ..Default::default()
+                },
+            };
+            launch_command(&request, Some("new"), false, false)
+                .unwrap()
+                .0
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        for (size, value) in [
+            (AutoCompact::Auto, "auto"),
+            (AutoCompact::Tokens(300_000), "300000"),
+        ] {
+            assert!(args("claude", Some(size), false)
+                .windows(2)
+                .any(|w| w == ["--autocompact", value]));
+        }
+        for args in [
+            args("claude", None, false),
+            args("claude", Some(AutoCompact::Tokens(300_000)), true),
+            args(
+                "/claude/versions/2.1.220",
+                Some(AutoCompact::Tokens(300_000)),
+                false,
+            ),
+        ] {
+            assert!(!args.iter().any(|arg| arg == "--autocompact"));
+        }
     }
     fn fork_point(provider: &str) -> crate::store::ForkPoint {
         crate::store::ForkPoint {
